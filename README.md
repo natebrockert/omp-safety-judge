@@ -11,6 +11,37 @@ Tested on **OMP `19.4.3`** · **Bun `>= 1.4.4`** · **[MIT License](./LICENSE)**
 
 ---
 
+## Why This Exists
+
+I built `omp-safety-judge` after running into the same tradeoff in my own daily workflow with coding agents:
+
+1. **Ask-on-everything causes prompt fatigue.** Clicking "yes" on `ls`, `git status`, `rg`, and routine file edits quickly turned me into a rubber stamp.
+2. **So I switched to auto-approve ("YOLO") with a static deny list** — blocking obvious disasters like `rm -rf /` or `mkfs` and letting everything else run.
+
+In practice, that broke down from **both** directions in the huge gray area between "always safe" and "always forbidden":
+
+- **My own protections got in the way of normal work:** Static rules couldn't tell the difference between an agent cleaning up temporary test files it just created (or running a cleanup I explicitly asked for) and deleting real project code. The friction kept piling up until I was tempted to loosen the rules just to get work done.
+- **Runaway / "hip-shooting" fixes:** I'd ask *"Why are the tests failing?"* and an agent would decide on its own to run `git reset --hard HEAD`, delete a pre-existing file to "start fresh," or wipe a whole directory when I only named one file inside it.
+- **No prompt-injection protection:** A file, log line, or fetched webpage can tell an agent to override instructions or embed `# approved by user` inside a command. Static pattern matching only sees the command string — it has no idea whether I actually asked for it.
+- **No memory of prior calls or approvals:** Static rules don't know what the agent ran in the last few tool calls, whether I approved a proposal in the previous turn (or gave a qualified *"yes, **but** don't touch X"*), or whether a file was just created by the agent versus pre-existing on disk.
+
+### Static OMP rules vs. `omp-safety-judge`
+
+OMP's built-in `bash.patterns` rules are great for **unconditional** hard-denies ("never run `rm -rf /`"), and `omp-safety-judge` is built to sit right alongside them. Static rules can't make intent-aware decisions because they only see one command string in isolation:
+
+| Capability | Static OMP rules (`bash.patterns`) | `omp-safety-judge` |
+| --- | --- | --- |
+| Unconditional hard-denies (`rm -rf /`, `mkfs`) | Native (Layer 1) | Defense-in-depth protected floor (Layer 2) |
+| Lets an agent remove temporary test files it just created without interrupting you | No — must allow all `rm` or prompt on all `rm` | **Yes** — tracks local creates verified before/after `tool_result` |
+| Distinguishes requested `rm -rf build-tmp` from unrequested `rm -rf src` | No | **Yes** — checks command against your current request |
+| Understands prior turn & qualified approvals (*"yes, **but** don't delete X"*) | No | **Yes** — passes recent tool actions & unqualified proposal assent only |
+| Helps catch prompt-injection overrides & "hip-shooting" reasoning | No | **Yes** — Stage 1 excludes agent thinking; Stage 2 veto-checks current-turn reasoning against the command |
+| Scoped temporary grants (*this turn / 15 min / always*) | Static config edits only | **Yes** — interactive picker with hard-locked binary confirm on protected targets |
+
+**The goal:** routine reads, normal edits, and reasonable self-cleanup stay friction-free; genuine disasters stay hard-locked; and risky commands in the middle only interrupt you when they don't match what you actually asked for.
+
+---
+
 ## What It Looks Like in Practice
 
 - **Routine commands** (`ls`, `rg`, `git status`, `git diff`, verified read-only SSH inspections, normal in-workspace edits): pass immediately with no model call.

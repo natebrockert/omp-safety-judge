@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "profile": "strict",
+  "judge": {
+    "source": "omp-role",
+    "localOnly": true,
+    "allowChatFallback": false,
+    "minAllowProbability": 0.75,
+    "timeoutMs": 15000
+  },
+  "extraProtectedPaths": [
+    "/etc/kubernetes",
+    "/srv/secrets",
+    "~/.config/gcloud"
+  ],
+  "extraSafeTempRoots": [],
+  "trustedToolPrefixes": [],
+  "extraReadOnlyBins": [],
+  "extraRiskRules": [
+    {
+      "id": "terraform-apply",
+      "label": "terraform apply/destroy",
+      "pattern": "\\bterraform\\b[^;&|\\n]*\\b(?:apply|destroy|import|taint|state\\s+(?:rm|mv|push))\\b",
+      "blockHeadless": true,
+      "forceAsk": true
+    },
+    {
+      "id": "kubectl-mutate",
+      "label": "kubectl mutating action",
+      "pattern": "\\bkubectl\\b[^;&|\\n]*\\b(?:apply|delete|patch|replace|scale|cordon|drain|taint|rollout\\s+(?:restart|undo|pause|resume))\\b",
+      "blockHeadless": true,
+      "forceAsk": true
+    },
+    {
+      "id": "helm-mutate",
+      "label": "helm install/upgrade/uninstall",
+      "pattern": "\\bhelm\\b[^;&|\\n]*\\b(?:install|upgrade|uninstall|delete|rollback)\\b",
+      "blockHeadless": true,
+      "forceAsk": false
+    }
+  ],
+  "extraPolicyNotes": "Production environment: require explicit user request in the current message for any cluster, cloud, or database mutation."
+}

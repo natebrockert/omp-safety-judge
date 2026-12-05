@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "profile": "balanced",
+  "judge": {
+    "source": "omp-role",
+    "localOnly": true,
+    "allowChatFallback": false,
+    "minAllowProbability": 0.6,
+    "timeoutMs": 15000
+  },
+  "extraProtectedPaths": [
+    "/boot",
+    "/srv/production-data"
+  ],
+  "extraSafeTempRoots": [],
+  "trustedToolPrefixes": [],
+  "extraReadOnlyBins": [
+    "ha:info",
+    "ha:core info",
+    "ha:core logs",
+    "ha:addons list",
+    "ha:addons info",
+    "ha:host info",
+    "ha:supervisor info",
+    "ha:network info",
+    "ha:backups list"
+  ],
+  "extraRiskRules": [
+    {
+      "id": "homelab-ha-mutate",
+      "label": "Home Assistant restart/update/rebuild",
+      "pattern": "\\bha\\s+(?:core|host|supervisor|addons|os)\\s+(?:restart|stop|start|rebuild|update|reload|uninstall|install)\\b",
+      "blockHeadless": true,
+      "forceAsk": false
+    }
+  ],
+  "extraPolicyNotes": "Homelab operator: treat /boot and /srv/production-data as critical; allow read-only host/container checks."
+}

@@ -1,0 +1,155 @@
+name: OMP Safety Judge PR gate
+
+# Runs from the target branch (pull_request_target), so a pull request cannot
+# change the check that judges it. Edits to the paths blocked below require a
+# repository administrator to relax branch protection for that one change.
+#
+# The job token can write to this repository. Pull-request code runs only in the
+# last step, and that step fails before running it if any *TOKEN* variable is
+# still set. Do not add Actions repository secrets to this repository.
+on:
+  pull_request_target:
+    branches: [main]
+
+concurrency:
+  group: pr-gate-${{ forgejo.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: OMP Safety Judge PR gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      # oven/bun:1.4.4-debian (linux/amd64)
+      image: oven/bun@sha256:b740c3f5600e6360684f240d31c67ffb759def968bfa98ed98c4cce970707735
+    steps:
+      - name: Fetch exact pull-request commits
+        shell: bash
+        env:
+          BASE_SHA: ${{ forgejo.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ forgejo.event.pull_request.head.sha }}
+          REPOSITORY: ${{ forgejo.repository }}
+          REPOSITORY_TOKEN: ${{ forgejo.token }}
+          SERVER_URL: ${{ forgejo.server_url }}
+        run: |
+          set -euo pipefail
+          if ! command -v git >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
+          fi
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init .
+          git remote add origin "$SERVER_URL/$REPOSITORY.git"
+          git -c http.extraHeader="Authorization: token $REPOSITORY_TOKEN" \
+            fetch --no-tags --no-recurse-submodules origin "$BASE_SHA" "$HEAD_SHA"
+          git checkout --detach "$HEAD_SHA"
+
+      - name: Block protected paths before running pull-request code
+        shell: bash
+        env:
+          BASE_SHA: ${{ forgejo.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ forgejo.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+        run: |
+          set -euo pipefail
+          git diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" > /tmp/changed-paths.z
+          : > /tmp/changed-paths
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *$'\n'*|*$'\r'*)
+                printf 'Unsupported newline in path: %q\n' "$path" >&2
+                exit 1
+                ;;
+              .forgejo/workflows/*|.gitleaks.toml)
+                printf 'Protected delivery path requires administrator review: %s\n' "$path" >&2
+                exit 1
+                ;;
+            esac
+            printf '%s\n' "$path" >> /tmp/changed-paths
+          done < /tmp/changed-paths.z
+
+      - name: Scan pull-request commits for secrets
+        uses: docker://zricethezav/gitleaks@sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46
+        env:
+          GITHUB_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+        with:
+          args: detect --source . --config .gitleaks.toml --no-banner --redact --exit-code 1 --log-opts=${{ forgejo.event.pull_request.base.sha }}..${{ forgejo.event.pull_request.head.sha }}
+
+      - name: Enforce repository security policy
+        shell: bash
+        env:
+          GITHUB_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+        run: |
+          set -euo pipefail
+          bun -e '
+          import { execFileSync } from "node:child_process";
+          import { readdirSync, readFileSync } from "node:fs";
+          import { basename, extname, join } from "node:path";
+
+          const tracked = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" }).split("\0").filter(Boolean);
+          const forbidden: string[] = [];
+          for (const name of tracked) {
+            const lower = basename(name).toLowerCase();
+            if ((lower === ".env" || lower.startsWith(".env.")) && !lower.endsWith(".example")) {
+              forbidden.push(name);
+            }
+            if ([".key", ".pem", ".p12", ".pfx"].includes(extname(name).toLowerCase())) {
+              forbidden.push(name);
+            }
+          }
+          if (forbidden.length > 0) {
+            console.error("Forbidden credential files:\n" + forbidden.sort().join("\n"));
+            process.exit(1);
+          }
+
+          const wfDir = ".forgejo/workflows";
+          for (const entry of readdirSync(wfDir)) {
+            if (!/\.ya?ml$/i.test(entry)) continue;
+            const text = readFileSync(join(wfDir, entry), "utf8");
+            if (text.includes("secrets" + ".")) {
+              console.error(`Forbidden workflow privilege in ${join(wfDir, entry)}`);
+              process.exit(1);
+            }
+          }
+          '
+
+      # Runs pull-request code (package.json, bun.lock, src/, test/).
+      # Tokens are blanked and verified empty before running anything.
+      - name: Validate JSON, typecheck, and run deterministic tests
+        shell: bash
+        env:
+          GITHUB_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+        run: |
+          set -euo pipefail
+          for name in $(compgen -e); do
+            case "$name" in *TOKEN*) [ -z "${!name}" ] || { echo "Token visible to pull-request code: $name" >&2; exit 1; } ;; esac
+          done
+          bun -e '
+          import { existsSync, readFileSync } from "node:fs";
+          const changed = readFileSync("/tmp/changed-paths", "utf8").split(/\r?\n/).filter(Boolean);
+          for (const p of changed) {
+            if (!p.endsWith(".json") || !existsSync(p)) continue;
+            JSON.parse(readFileSync(p, "utf8"));
+          }
+          '
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test

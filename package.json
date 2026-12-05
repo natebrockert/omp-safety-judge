@@ -1,0 +1,44 @@
+{
+  "name": "omp-safety-judge",
+  "version": "0.1.0",
+  "description": "Intent-aware tool approval extension for Oh My Pi (OMP): fast deterministic guards + local/native judgment models + verified artifact ownership",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "src",
+    "skills",
+    "examples",
+    "docs",
+    "README.md",
+    "CONTRIBUTING.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "oh-my-pi",
+    "omp",
+    "pi-extension",
+    "safety",
+    "permissions",
+    "system-one",
+    "local-llm"
+  ],
+  "omp": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "bun test",
+    "test:live": "bun run test/live-scenarios.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "bun": ">=1.4.4"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-ai": "19.4.3",
+    "@oh-my-pi/pi-coding-agent": "19.4.3",
+    "@types/bun": "^1.4.2",
+    "typescript": "^5.8.0"
+  }
+}

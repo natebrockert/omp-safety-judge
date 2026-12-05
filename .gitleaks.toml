@@ -1,0 +1,14 @@
+# Secret scan for pull requests (.forgejo/workflows/pr-gate.yml).
+# Editing this file requires a repository administrator to relax branch protection for that change.
+
+[extend]
+useDefault = true
+
+# Synthetic redaction-test fixture in test/safety-judge.test.ts (dummy 1Password-prefixed string used solely to assert redaction)
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Synthetic dummy token literal in redaction unit test"
+regexTarget = "line"
+regexes = ['''ops_1234567890abcdef''']

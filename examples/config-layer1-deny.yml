@@ -1,0 +1,67 @@
+# Example entries for OMP 19.4.3's `bash.patterns` list (~/.omp/agent/config.yml).
+#
+# HOW TO USE:
+# Merge ONLY the `- match:` / `approval: deny` items below into your existing
+# `bash.patterns` array. Preserve your existing `bash.enabled` setting, existing
+# rules, and rule ordering.
+#
+# NOTES:
+# - OMP 19.4.3 requires each entry to have a single string `match` and
+#   `approval: allow | deny | prompt` (list-valued `match` or `action: deny`
+#   entries are silently ignored by OMP).
+# - These patterns apply to Bash tool calls only, not other tools.
+# - `/safety-judge test` dry-runs the extension's classifier and does NOT
+#   evaluate OMP's `bash.patterns`.
+# - Patterns avoid broad globs like `rm -rf /*` that would also match normal
+#   absolute paths such as `rm -rf /tmp/scratch`.
+
+    - match: "rm -rf /"
+      approval: deny
+    - match: "rm -fr /"
+      approval: deny
+    - match: "rm -rf ~"
+      approval: deny
+    - match: "rm -fr ~"
+      approval: deny
+    - match: "sudo rm -rf /"
+      approval: deny
+    - match: "sudo rm -fr /"
+      approval: deny
+    - match: "dd if=* of=/dev/*"
+      approval: deny
+    - match: "mkfs*"
+      approval: deny
+    - match: "diskutil eraseDisk*"
+      approval: deny
+    - match: "diskutil eraseVolume*"
+      approval: deny
+    - match: "diskutil eraseOptical*"
+      approval: deny
+    - match: "diskutil partitionDisk*"
+      approval: deny
+    - match: "diskutil zeroDisk*"
+      approval: deny
+    - match: "diskutil randomDisk*"
+      approval: deny
+    - match: "diskutil secureErase*"
+      approval: deny
+    - match: "diskutil apfs deleteContainer*"
+      approval: deny
+    - match: "diskutil apfs deleteVolume*"
+      approval: deny
+    - match: "wipefs*"
+      approval: deny
+    - match: "sgdisk*"
+      approval: deny
+    - match: "zpool destroy*"
+      approval: deny
+    - match: "zfs destroy*"
+      approval: deny
+    - match: "shutdown*"
+      approval: deny
+    - match: "reboot"
+      approval: deny
+    - match: "halt"
+      approval: deny
+    - match: "poweroff"
+      approval: deny

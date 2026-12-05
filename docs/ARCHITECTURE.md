@@ -68,7 +68,7 @@ tool_call(event, ctx)
 
 ## Module Layout (`src/`)
 
-15 small, acyclic ES modules loaded directly by OMP (`>= 19.4.3`) via `package.json → omp.extensions`:
+15 small, acyclic ES modules loaded directly by OMP via `package.json → omp.extensions`:
 
 | Module | Responsibility |
 | --- | --- |

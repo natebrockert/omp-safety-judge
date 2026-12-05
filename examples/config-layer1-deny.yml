@@ -6,7 +6,7 @@
 # rules, and rule ordering.
 #
 # NOTES:
-# - OMP (>= 19.4.3) requires each entry to have a single string `match` and
+# - OMP requires each entry to have a single string `match` and
 #   `approval: allow | deny | prompt` (list-valued `match` or `action: deny`
 #   entries are silently ignored by OMP).
 # - These patterns apply to Bash tool calls only, not other tools.

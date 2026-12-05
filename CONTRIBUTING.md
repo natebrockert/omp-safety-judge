@@ -24,7 +24,7 @@ bun test
 If you have a local System One judge running (e.g. LM Studio with `h2o-lightning-4b`), you can also run the opt-in live suite:
 
 ```bash
-bun run test:live
+SAFETY_JUDGE_BASE_URL=http://127.0.0.1:1234 SAFETY_JUDGE_MODEL=lm-studio/h2o-lightning-4b bun run test:live
 ```
 
 Keep tests focused on real hook behavior and enforcement decisions (no brittle mocks mirroring internal implementation), and never include personal hostnames, paths, or credentials in fixtures or docs.

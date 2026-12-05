@@ -4,7 +4,7 @@ An intent-aware tool approval extension for [Oh My Pi (OMP)](https://github.com/
 
 Routine reads and safe workspace edits run without a model call. When an agent attempts a deletion, destructive Git/Docker/SQL command, remote host mutation, or protected-path write, `omp-safety-judge` checks whether the action actually matches your current request (and current-turn reasoning) before deciding whether to let it through or show a plain-English confirmation card.
 
-Tested on **OMP `19.4.3`** · **Bun `>= 1.4.4`** · **[MIT License](./LICENSE)**
+Tested on **OMP `19.4.5`** (`>= 19.4.3`) · **Bun `>= 1.4.4`** · **[MIT License](./LICENSE)**
 
 > **Approval assistant, not an OS sandbox.**
 > `omp-safety-judge` helps catch accidental deletions, scope creep, unintended writes to protected paths, and suspicious agent actions in trusted OMP sessions. It asks on recognized writes to listed protected targets (reads may pass), and a fast-allow means no further check by this extension — not that an operation is safe or that OMP itself permits it. It does **not** replace OS permissions, containers, VM isolation, or OMP's own approval settings.
@@ -225,7 +225,7 @@ Passing `--no-judge` to OMP forces manual review when a call reaches the judge s
 ## Development & Contributing
 
 ```bash
-# Install dev dependencies (TypeScript + OMP 19.4.3 types)
+# Install dev dependencies (TypeScript + OMP ^19.4.5 types)
 bun install
 
 # Typecheck against @oh-my-pi/pi-coding-agent & @oh-my-pi/pi-ai

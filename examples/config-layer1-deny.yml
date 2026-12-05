@@ -1,4 +1,4 @@
-# Example entries for OMP 19.4.3's `bash.patterns` list (~/.omp/agent/config.yml).
+# Example entries for OMP's `bash.patterns` list (~/.omp/agent/config.yml).
 #
 # HOW TO USE:
 # Merge ONLY the `- match:` / `approval: deny` items below into your existing
@@ -6,7 +6,7 @@
 # rules, and rule ordering.
 #
 # NOTES:
-# - OMP 19.4.3 requires each entry to have a single string `match` and
+# - OMP (>= 19.4.3) requires each entry to have a single string `match` and
 #   `approval: allow | deny | prompt` (list-valued `match` or `action: deny`
 #   entries are silently ignored by OMP).
 # - These patterns apply to Bash tool calls only, not other tools.

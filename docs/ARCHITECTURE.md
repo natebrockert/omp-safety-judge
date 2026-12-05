@@ -68,7 +68,7 @@ tool_call(event, ctx)
 
 ## Module Layout (`src/`)
 
-15 small, acyclic ES modules loaded directly by OMP 19.4.3 via `package.json → omp.extensions`:
+15 small, acyclic ES modules loaded directly by OMP (`>= 19.4.3`) via `package.json → omp.extensions`:
 
 | Module | Responsibility |
 | --- | --- |
@@ -92,7 +92,7 @@ tool_call(event, ctx)
 
 ## Core Design Invariants
 
-1. **Literal host import for OMP compatibility:** `src/judge.ts` imports `"@oh-my-pi/pi-ai/judgment"` with a literal string specifier so OMP 19.4.3's bundled-module rewriter intercepts it cleanly and resolves native judgment models at runtime.
+1. **Literal host import for OMP compatibility:** `src/judge.ts` imports `"@oh-my-pi/pi-ai/judgment"` with a literal string specifier so OMP's bundled-module rewriter intercepts it cleanly and resolves native judgment models at runtime.
 2. **Fail-closed on errors and broken config:** Transport errors, missing probabilities, invalid responses, internal exceptions, headless `ask` outcomes, and cold-start broken configs all fail closed to `ask` / block.
 3. **Asymmetric 2-stage veto:** Untrusted assistant reasoning (`agent_thinking`) is never passed to Stage 1; it is inspected only in Stage 2 after Stage 1 approves, and can only veto `allow` → `ask`.
 4. **Honest ownership tracking:** Local files/dirs are added to `session_created_artifacts` only when a `toolCallId` is present, the path did not exist before execution, `tool_result` reports `isError: false`, and the path exists on disk afterward. Same-command text guesses and unverified remote paths are not claimed as verified ownership.

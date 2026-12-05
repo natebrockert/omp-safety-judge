@@ -1,8 +1,17 @@
 node_modules/
 dist/
+coverage/
+.omp/
 .DS_Store
+*.tsbuildinfo
+*.swp
 .env
 .env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
 *.log
 *.jsonl
 *.jsonl.*

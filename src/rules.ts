@@ -17,7 +17,7 @@ import { extractTargetPaths, hasNonFileUriScheme, matchesSelfExt, resolveRealTar
 import {
   BASH_RISK_RULES,
   EVAL_DIRECT_RISK_RULES,
-  EVAL_MUTATES_PAT,
+  EVAL_FS_MUTATES_PAT,
   EVAL_SHELL_CALL_PAT,
   EXTERNAL_MUTATING_VERB_PAT,
   FAST_ALLOW_TOOLS,
@@ -468,60 +468,100 @@ export function assessToolCall(
   if (toolName === "eval") {
     const code = stringifyToolInput(toolName, input, effectiveCwd)
     const evalTruncated = code.length > MAX_INPUT_CHARS
-    if (EVAL_MUTATES_PAT.test(code)) {
-      let target: string | null = null
+    let protectedTarget: string | null = null
+
+    // 3a. Shell / subprocess calls inside eval: inspect extracted shell strings via the target-aware bash protected scanner
+    // so read-only `subprocess.run(["git", "log"])` in a protected repo passes while `subprocess.run(["rm", "/boot/x"])` hard-locks.
+    if (EVAL_SHELL_CALL_PAT.test(code)) {
+      const shellStrings = extractShellStringsFromCode(code)
+      const shellProt = shellStrings ? findProtectedMutationInScript(shellStrings, new Map(), effectiveCwd, false) : null
+      if (shellProt) {
+        protectedTarget = shellProt.target
+      }
+    }
+
+    // 3b. Direct filesystem mutations inside eval
+    if (!protectedTarget && EVAL_FS_MUTATES_PAT.test(code)) {
       const directHit = classifyProtectedToken(code, policy)
-      const isEtcOrCustom =
-        directHit === "/etc/" || (directHit !== null && policy.extraProtected.some((ep) => ep.label === directHit))
-      if (directHit) {
-        if (!isEtcOrCustom) {
-          // Always hard-block ~/.omp, safety-judge, ~/.ssh, ~/.gnupg, ~/.aws, .git/hooks, .git/config, /System/, strict creds
-          target = directHit
-        } else {
-          // For /etc/ and user-configured extraProtectedPaths, require an actual filesystem or shell mutation targeting
-          // the protected path so scratch tests mentioning a path in a non-FS fixture string do not false-trigger.
-          const shellStrings = extractShellStringsFromCode(code)
-          const shellProt = shellStrings ? findProtectedMutationInScript(shellStrings, new Map(), effectiveCwd, false) : null
-          if (shellProt) {
-            target = shellProt.target
-          } else {
-            const fsArgRe =
-              /(?:\b(?:open|Path|writeFile(?:Sync)?|appendFile(?:Sync)?|rmSync|unlinkSync|rmdirSync|renameSync|copyFile(?:Sync)?|chmodSync|chownSync|truncateSync|mkdirSync|symlinkSync|linkSync|openSync|createWriteStream)\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`]|\b(?:os|shutil|fs|fs\.promises|Bun|Deno)\.[A-Za-z_]+\s*\([^)\n]*['"`]([^'"`\n]+)['"`])/gi
-            for (const m of code.matchAll(fsArgRe)) {
-              const argPath = (m[1] ?? m[2] ?? "").trim()
-              if (argPath && (isProtectedPath(argPath, effectiveCwd, policy) || classifyProtectedToken(argPath, policy) !== null)) {
-                target = classifyProtectedToken(argPath, policy) ?? argPath
-                break
-              }
+      const isTargetScopedToken =
+        directHit === "/etc/" ||
+        directHit === "/System/" ||
+        (directHit !== null && policy.extraProtected.some((ep) => ep.label === directHit))
+      const cwdIsProtected = isProtectedPath(effectiveCwd, effectiveCwd, policy)
+      let sawLiteralFsArg = false
+      if (directHit && !isTargetScopedToken) {
+        // Always hard-block direct FS mutations mentioning ~/.omp, safety-judge, ~/.ssh, ~/.gnupg, ~/.aws, .git/hooks, .git/config, strict creds
+        protectedTarget = directHit
+      } else {
+        // For /etc/, /System/, extraProtectedPaths, symlinks, and protected-cwd relative paths, check concrete FS mutation arguments.
+        // Match first (path) argument for sawLiteralFsArg so a literal data payload (`fs.writeFileSync(varPath, 'hello')`) never masks an unresolved destination,
+        // and separately inspect second-argument destinations of 2-path mutators (`rename`/`replace`/`move`/`copy*`/`symlink`/`link`).
+        const fsFirstArgRe =
+          /(?:\bopen\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`]\s*,\s*(?:mode\s*=\s*)?['"][rbtU]*[wax+][rwxabt+U]*['"]|\b(?:Path|writeFile(?:Sync)?|appendFile(?:Sync)?|rmSync|unlinkSync|rmdirSync|renameSync|copyFile(?:Sync)?|chmodSync|chownSync|truncateSync|mkdirSync|symlinkSync|linkSync|openSync|createWriteStream)\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`]|\b(?:os\.(?:remove|unlink|rmdir|removedirs|rename|replace|chmod|chown|symlink|link|truncate|mkdir|makedirs)|shutil\.(?:rmtree|move|copy(?:2|file|tree|mode|stat)?|chown|make_archive|unpack_archive)|fs(?:\.promises)?\.(?:rm|unlink|rmdir|write|append|rename|copy|chmod|chown|truncate|mkdir|symlink|link|open(?:Sync)?|createWriteStream)[A-Za-z_]*|Bun\.write|Deno\.(?:write(?:TextFile|File)?(?:Sync)?|remove(?:Sync)?|mkdir(?:Sync)?))\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`])/gi
+        for (const m of code.matchAll(fsFirstArgRe)) {
+          const argPath = (m[1] ?? m[2] ?? m[3] ?? "").trim()
+          if (!argPath) continue
+          sawLiteralFsArg = true
+          if (isProtectedPath(argPath, effectiveCwd, policy) || classifyProtectedToken(argPath, policy) !== null) {
+            protectedTarget = classifyProtectedToken(argPath, policy) ?? argPath
+            break
+          }
+        }
+        if (!protectedTarget) {
+          const fsDestArgRe =
+            /\b(?:os\.(?:rename|replace|symlink|link)|shutil\.(?:move|copy(?:2|file|tree|mode|stat)?)|fs(?:\.promises)?\.(?:rename|copy|symlink|link)[A-Za-z_]*|renameSync|copyFile(?:Sync)?|symlinkSync|linkSync)\s*\([^,\n)]+,\s*[rfb]?['"`]([^'"`\n]+)['"`]/gi
+          for (const m of code.matchAll(fsDestArgRe)) {
+            const destPath = (m[1] ?? "").trim()
+            if (destPath && (isProtectedPath(destPath, effectiveCwd, policy) || classifyProtectedToken(destPath, policy) !== null)) {
+              protectedTarget = classifyProtectedToken(destPath, policy) ?? destPath
+              break
             }
           }
         }
       }
-      if (!target) {
-        // Resolve local relative/symlink path literals (e.g. `harmless_name` -> `/etc/hosts`) without re-flagging exempted `/etc/` or custom fixture strings
+      // Fail closed when a direct FS write has no statically resolved path literal AND protected-path evidence is present
+      // (e.g. `p = '/System/x'; open(p, 'w')` or `p = 'evil.ts'; open(p, 'w')` inside a protected working directory).
+      if (!protectedTarget && !sawLiteralFsArg) {
+        if (directHit) {
+          protectedTarget = directHit
+        } else if (cwdIsProtected) {
+          protectedTarget = classifyProtectedToken(effectiveCwd, policy) ?? effectiveCwd
+        }
+      }
+      if (!protectedTarget && !cwdIsProtected) {
+        // Resolve local relative/symlink path literals (e.g. `const p = "harmless_link"; fs.writeFileSync(p, "x")` -> `/etc/hosts`)
+        // without re-flagging exempted `/etc/`, `/System/`, or custom fixture strings, and without treating bare strings in a
+        // protected working directory (like `'git'`) as mutated file paths.
         for (const lit of extractShellStringsFromCode(code).split(/\r?\n/)) {
           const trimmedLit = lit.trim()
           if (!trimmedLit || /[\s$*?;|&<>`]/.test(trimmedLit)) continue
           const litTok = classifyProtectedToken(trimmedLit, policy)
-          if (litTok === "/etc/" || (litTok !== null && policy.extraProtected.some((ep) => ep.label === litTok))) continue
+          if (
+            litTok === "/etc/" ||
+            litTok === "/System/" ||
+            (litTok !== null && policy.extraProtected.some((ep) => ep.label === litTok))
+          ) {
+            continue
+          }
           if (isProtectedPath(trimmedLit, effectiveCwd, policy)) {
             const real = resolveRealTarget(trimmedLit, effectiveCwd)
-            target = classifyProtectedToken(real, policy) ?? real
+            protectedTarget = classifyProtectedToken(real, policy) ?? real
             break
           }
         }
       }
-      if (target) {
-        return {
-          risky: true,
-          ruleId: "eval-protected-path",
-          label: `eval mutating protected path (${target})`,
-          forceAsk: true,
-          protected: true,
-          blockHeadless: true,
-          truncated: evalTruncated,
-          binaryReason: `protected path (${target}) — never auto-granted`,
-        }
+    }
+
+    if (protectedTarget) {
+      return {
+        risky: true,
+        ruleId: "eval-protected-path",
+        label: `eval mutating protected path (${protectedTarget})`,
+        forceAsk: true,
+        protected: true,
+        blockHeadless: true,
+        truncated: evalTruncated,
+        binaryReason: `protected path (${protectedTarget}) — never auto-granted`,
       }
     }
     const allHits: RuleMatch[] = []

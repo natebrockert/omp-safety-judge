@@ -395,9 +395,81 @@ describe("protected floor, enforcement decisions & disk/LSP/uniq guards", () => 
     expect((await callTool("eval", { code: `require('fs').writeFileSync(${JSON.stringify(linkPath)}, 'x')` })).prompt).toBe(
       "binary_confirm",
     )
+    expect((await callTool("eval", { code: `const p = ${JSON.stringify(linkPath)}; require('fs').writeFileSync(p, 'x')` })).prompt).toBe(
+      "binary_confirm",
+    )
     expect(
       (await callTool("edit", { path: join(WORKSPACE, "a.ts"), input: `¶ ${join(WORKSPACE, "a.ts")}#1234\nMV /boot/config/go\n` })).prompt,
     ).toBe("binary_confirm")
+  })
+
+  test("eval protected-path guard avoids false positives on read-only scripts while hard-locking real protected writes", async () => {
+    const protectedExtDir = join(AGENT_DIR, "extensions")
+    mkdirSync(protectedExtDir, { recursive: true })
+
+    // Read-only Python eval with open('archive...'), Path.open('r'), 2-arg str.replace(), /System/ mention, or read-only subprocess in protected cwd -> fast-allow
+    expect(
+      (
+        await callTool("eval", {
+          code: "from pathlib import Path\np = '/System/Volumes/Data/archive.txt'\nprint(open('archive.txt').read().replace('a', 'b'))\nprint(Path('/System/Library/test').open('r').read())",
+        })
+      ).blocked,
+    ).toBe(false)
+    expect(
+      (
+        await callTool(
+          "eval",
+          { code: "import subprocess as sp\nprint(sp.check_output(['git', 'status']).decode().replace('a', 'b'))" },
+          { cwd: protectedExtDir },
+        )
+      ).blocked,
+    ).toBe(false)
+    expect(
+      (
+        await callTool("eval", {
+          code: "skip = '/System/'\nopen('/tmp/report.txt', 'w').write('ok')",
+        })
+      ).blocked,
+    ).toBe(false)
+    expect(
+      (
+        await callTool("eval", { code: "open('/tmp/report.txt', 'w').write('ok')" }, { cwd: protectedExtDir })
+      ).blocked,
+    ).toBe(false)
+    expect(
+      (
+        await callTool("eval", { code: "import sys\nsys.stdout.write('ok\\n')\nsys.stderr.write('warn\\n')" }, { cwd: protectedExtDir })
+      ).blocked,
+    ).toBe(false)
+    expect(
+      (
+        await callTool("eval", { code: "process.stdout.write('ok\\n')" }, { cwd: protectedExtDir })
+      ).blocked,
+    ).toBe(false)
+
+    // Real mutations targeting /System/, protected cwd files (literal or variable), shutil metadata, touch via subprocess, or Bun.$ -> hard-lock
+    const evalHardLocks: Array<{ code: string; cwd?: string }> = [
+      { code: "open('/System/Library/test', 'w').write('x')" },
+      { code: "from pathlib import Path\nPath('/System/Library/test').open('w')" },
+      { code: "p = '/System/Library/test'\nopen(p, 'w').write('x')" },
+      { code: "from pathlib import Path\nPath('/System/Library/test').unlink()" },
+      { code: "import os\nos.remove('/System/Library/test')" },
+      { code: "import shutil\nshutil.copymode('/tmp/a', '/etc/hosts')" },
+      { code: "import subprocess\nsubprocess.run(['rm', '-f', '/boot/config/go'])" },
+      { code: "import subprocess\nsubprocess.run(['touch', '~/.ssh/authorized_keys'])" },
+      { code: "await Bun.$`rm -f /boot/config/go`" },
+      { code: "open('custom.ts', 'w').write('x')", cwd: protectedExtDir },
+      { code: "p = 'custom.ts'\nopen(p, 'w').write('x')", cwd: protectedExtDir },
+      { code: "const p = 'custom.ts'; fs.writeFileSync(p, 'hello')", cwd: protectedExtDir },
+      { code: "const p = '/System/Library/test'; fs.writeFileSync(p, 'hello')" },
+      { code: "import subprocess\nsubprocess.run(['rm', '-f', 'custom.ts'])", cwd: protectedExtDir },
+    ]
+    for (const tc of evalHardLocks) {
+      const res = await callTool("eval", { code: tc.code }, { cwd: tc.cwd })
+      expect(res.prompt).toBe("binary_confirm")
+      expect(res.blocked).toBe(true)
+      expect(res.body).toContain("Policy:")
+    }
   })
 })
 
@@ -424,6 +496,55 @@ describe("verified read-only SSH & nested destructive inspection", () => {
     expect((await runBash("ssh user@example.internal 'rm -rf /tmp/old'")).prompt).toBe("binary_confirm")
     expect((await runBash("ssh user@example.internal 'rm' '-rf' /tmp/old 2> /dev/null")).prompt).toBe("binary_confirm")
     expect((await runBash("ssh \"$TARGET_HOST\" 'ls'")).prompt).toBe("binary_confirm")
+
+    // Explicit OpenSSH disable options (`ControlPath=none`, `ControlMaster=no`, etc.) stay safe for read-only fast-allow, judging, and scoped grants
+    expect(
+      (
+        await runBash(
+          "ssh -T -o BatchMode=yes -o ControlPath=none -o ControlMaster=no -o PermitLocalCommand=no -o ProxyCommand=none -o RemoteCommand=none -o LocalCommand=none user@example.internal 'ls -la /tmp'",
+        )
+      ).blocked,
+    ).toBe(false)
+    expect((await runBash("ssh -o 'ControlPath none' -oControlMaster=no user@example.internal 'uname -a'")).blocked).toBe(false)
+
+    let judgeCalledForDisabledControlPath = false
+    const sshHeredocDisabled = await runBash(
+      "ssh -T -o BatchMode=yes -o ControlPath=none -o ControlMaster=no user@example.internal 'bash -s' <<'SH'\necho ok\nSH",
+      {
+        mockFetch: () => {
+          judgeCalledForDisabledControlPath = true
+          return { answers: { decision: { choice: "ask", probabilities: { allow: 0.3, ask: 0.7 } } } }
+        },
+      },
+    )
+    expect(judgeCalledForDisabledControlPath).toBe(true)
+    expect(sshHeredocDisabled.prompt).toBe("select_menu")
+    expect(sshHeredocDisabled.options?.find((o) => o.startsWith("Allow for 15 min"))).toContain("ssh (user@example.internal)")
+
+    // Enabling those same SSH options (or quoting command-valued `"none"`, which OpenSSH treats as a literal command) still forces one-time binary confirm
+    for (const unsafeSsh of [
+      "ssh -o ControlPath=/tmp/mux.sock user@example.internal 'ls'",
+      "ssh -o ControlMaster=yes user@example.internal 'ls'",
+      "ssh -o ControlMaster=auto user@example.internal 'ls'",
+      "ssh -o PermitLocalCommand=yes user@example.internal 'ls'",
+      "ssh -o ProxyCommand='nc %h %p' user@example.internal 'ls'",
+      "ssh -o 'ProxyCommand=\"none\"' user@example.internal 'ls'",
+      "ssh -o RemoteCommand=id user@example.internal 'ls'",
+      "ssh -o 'RemoteCommand=\"none\"' user@example.internal 'ls'",
+      "ssh -o LocalCommand=id user@example.internal 'ls'",
+      "ssh -o 'LocalCommand=\"none\"' user@example.internal 'ls'",
+    ]) {
+      let called = false
+      const res = await runBash(unsafeSsh, {
+        mockFetch: () => {
+          called = true
+          return { answers: { decision: { choice: "allow", probabilities: { allow: 0.99, ask: 0.01 } } } }
+        },
+      })
+      expect(res.prompt).toBe("binary_confirm")
+      expect(res.blocked).toBe(true)
+      expect(called).toBe(false)
+    }
   })
 })
 

@@ -595,6 +595,24 @@ export function skipLeadingWrappers(words: ShellWord[]): number {
 }
 
 
+export function isUnsafeSshOption(opt: string): boolean {
+  const trimmed = opt.trim()
+  const m = trimmed.match(SSH_UNSAFE_OPT_PAT)
+  if (!m) return false
+  const key = m[0].toLowerCase()
+  const rest = trimmed.slice(m[0].length)
+  const sep = rest.match(/^(?:\s*=\s*|\s+)(.*)$/)
+  if (!sep) return true
+  const val = sep[1].trim().toLowerCase()
+  if ((key === "controlpath" || key === "proxycommand" || key === "remotecommand" || key === "localcommand") && val === "none") {
+    return false
+  }
+  if ((key === "controlmaster" || key === "permitlocalcommand") && val === "no") {
+    return false
+  }
+  return true
+}
+
 export function parseSshCommandWords(words: ShellWord[], cmdIdx: number): ParsedRemoteInvocation {
   let i = cmdIdx + 1
   let port: string | undefined
@@ -607,7 +625,7 @@ export function parseSshCommandWords(words: ShellWord[], cmdIdx: number): Parsed
       hasUnsafeOption = true
     }
     if (SSH_UNSAFE_FLAGS.has(flag)) hasUnsafeOption = true
-    if (flag === "o" && val && SSH_UNSAFE_OPT_PAT.test(val.trim())) {
+    if (flag === "o" && (!val || isUnsafeSshOption(val))) {
       hasUnsafeOption = true
     }
   }

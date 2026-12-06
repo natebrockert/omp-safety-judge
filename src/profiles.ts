@@ -92,7 +92,7 @@ export const BASE_SAFE_TEMP_ROOTS: string[] = [
 
 // Mutating command indicators for protected-path analysis (target-aware; does NOT treat bare bash/sh/curl/wget reads as mutations)
 export const PROTECTED_DIRECT_MUTATOR_PAT = new RegExp(
-  `${"(?:^|[;&|(\\n`]|[$]\\()\\s*(?:(?:sudo|env|command|builtin|exec|nohup|time|nice|if|then|elif|else|do)\\s+|timeout\\s+[^\\s;&|()]+\\s+|[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:\\\\.|[^\"\\\\])*\"|[^'\"\\s;&|()]*)\\s+)*(?:\\/[\\w./-]*\\/)?"}(?:rm|unlink|mv|tee|install|ln|chmod|chown|chflags|truncate|shred|ditto|patch|sponge|git\\s+(?:apply|mv|checkout|restore|reset|clean))\\b|\\b(?:sed|perl)\\b[^;&|\\n]*(?:\\s-[a-zA-Z]*i\\b|--in-place\\b)|\\bgawk\\b[^;&|\\n]*-i\\s+inplace\\b|\\bfind\\b[^;&|\\n]*\\s(?:-delete|-exec(?:dir)?\\b)`,
+  `${"(?:^|[;&|(\\n`]|[$]\\()\\s*(?:(?:sudo|env|command|builtin|exec|nohup|time|nice|if|then|elif|else|do)\\s+|timeout\\s+[^\\s;&|()]+\\s+|[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:\\\\.|[^\"\\\\])*\"|[^'\"\\s;&|()]*)\\s+)*(?:\\/[\\w./-]*\\/)?"}(?:rm|unlink|mv|tee|install|ln|touch|mkdir|chmod|chown|chflags|truncate|shred|ditto|patch|sponge|git\\s+(?:apply|mv|checkout|restore|reset|clean))\\b|\\b(?:sed|perl)\\b[^;&|\\n]*(?:\\s-[a-zA-Z]*i\\b|--in-place\\b)|\\bgawk\\b[^;&|\\n]*-i\\s+inplace\\b|\\bfind\\b[^;&|\\n]*\\s(?:-delete|-exec(?:dir)?\\b)`,
   "i",
 )
 export const PROTECTED_INLINE_INTERP_PAT =
@@ -124,11 +124,18 @@ export const SSH_BOOL_FLAGS = new Set(["4", "6", "A", "a", "C", "f", "G", "g", "
 
 // Used for protected cwd fallback
 export const BASH_CWD_MUTATES_PAT =
-  /\b(?:rm|unlink|mv|cp|tee|install|ln|chmod|chown|chflags|truncate|shred|dd|rsync|ditto|unzip|patch|sponge|gawk\s+[\s\S]*-i\s+inplace|sed\s+[\s\S]*-i|perl\s+[\s\S]*-i|git\s+(?:apply|mv|checkout|restore|reset|clean))\b/i
+  /\b(?:rm|unlink|mv|cp|tee|install|ln|touch|mkdir|chmod|chown|chflags|truncate|shred|dd|rsync|ditto|unzip|patch|sponge|gawk\s+[\s\S]*-i\s+inplace|sed\s+[\s\S]*-i|perl\s+[\s\S]*-i|git\s+(?:apply|mv|checkout|restore|reset|clean))\b/i
 
-// Eval mutation indicator (paired with protected-path check so read-only config inspection in eval fast-allows)
-export const EVAL_MUTATES_PAT =
-  /(?:\bopen\s*\([^)]*['"][wax+]|(?:\.write(?:_text|_bytes)?|\.unlink|\.rmdir|\.rename|\.replace|\.symlink_to|\.chmod|\.touch|\.mkdir)\s*\(|\bshutil\.|\bos\.(?:remove|unlink|rmdir|removedirs|rename|replace|chmod|chown|symlink|link|truncate|mkdir|makedirs|system|popen)\b|\bsubprocess\b|\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|rmSync|unlinkSync|rmdirSync|renameSync|copyFile(?:Sync)?|chmodSync|chownSync|truncateSync|mkdirSync|mkdtempSync|symlinkSync|linkSync|openSync|createWriteStream|execSync|spawnSync|execFile(?:Sync)?|child_process)\b|\bfs\.(?:rm|unlink|rmdir|write|append|rename|copy|chmod|chown|truncate|mkdir|symlink|link|open|createWriteStream|promises)\b|\bBun\.(?:write|spawn|\$)|\bDeno\.(?:write(?:TextFile|File)?(?:Sync)?|remove(?:Sync)?|mkdir(?:Sync)?|Command)\b|\bsh\s*\()/
+// Eval shell/subprocess wrapper indicator (scanned via bash rules & protected-script scanner rather than raw FS-literal matching)
+export const EVAL_SHELL_CALL_PAT =
+  /(?:\bsh\s*\(|\bBun\.\$|\b(?:subprocess|os\.system|os\.popen|child_process|Bun\.spawn|execSync|spawnSync|execFile(?:Sync)?|Deno\.Command)\b)/
+
+// Direct filesystem mutation indicator for eval (excludes shell wrappers, stdout/stderr writes, and 2-arg string `.replace(a, b)`)
+export const EVAL_FS_MUTATES_PAT =
+  /(?:\bopen\s*\((?:[^()\n]|\([^()\n]*\))*,\s*(?:mode\s*=\s*)?['"][rbtU]*[wax+][rwxabt+U]*['"]|\.open\s*\(\s*(?:mode\s*=\s*)?['"][rbtU]*[wax+][rwxabt+U]*['"]|(?<!\b(?:stdout|stderr))\.write\s*\(|(?:\.write_(?:text|bytes)|\.unlink|\.rmdir|\.rename|\.symlink_to|\.chmod|\.touch|\.mkdir)\s*\(|\.replace\s*\([^,\n)]+\)|\bshutil\.(?:rmtree|move|copy(?:2|file|tree|mode|stat)?|chown|make_archive|unpack_archive)\b|\bos\.(?:remove|unlink|rmdir|removedirs|rename|replace|chmod|chown|symlink|link|truncate|mkdir|makedirs)\b|\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|rmSync|unlinkSync|rmdirSync|renameSync|copyFile(?:Sync)?|chmodSync|chownSync|truncateSync|mkdirSync|mkdtempSync|symlinkSync|linkSync|openSync|createWriteStream)\b|\bfs(?:\.promises)?\.(?:rm|unlink|rmdir|write|append|rename|copy|chmod|chown|truncate|mkdir|symlink|link|open(?:Sync)?\b|createWriteStream)|\bBun\.write\b|\bDeno\.(?:write(?:TextFile|File)?(?:Sync)?|remove(?:Sync)?|mkdir(?:Sync)?)\b)/
+
+// Combined eval/inline-interpreter mutation indicator (paired with protected-path check so read-only inspection fast-allows)
+export const EVAL_MUTATES_PAT = new RegExp(`${EVAL_FS_MUTATES_PAT.source}|${EVAL_SHELL_CALL_PAT.source}`)
 
 // Command-position anchor (non-backtracking assignment value class; covers wrappers, env prefixes, bash -c, subshells, full binary paths)
 export const CMD_POS =
@@ -299,9 +306,6 @@ export const EVAL_DIRECT_RISK_RULES: RiskRule[] = [
     blockHeadless: true,
   },
 ]
-
-export const EVAL_SHELL_CALL_PAT =
-  /(?:\bsh\s*\(|\b(?:subprocess|os\.system|os\.popen|child_process|Bun\.spawn|Bun\.\$|execSync|spawnSync|execFile(?:Sync)?|Deno\.Command)\b)/
 
 export const INLINE_INTERP_CALL_PAT =
   /(?:^|[;&|(\n])\s*(?:(?:\/[\w./-]*\/|[\w./-]+\/)?(?:python[23]?|node|bun|deno|ruby|perl|php))\s+(?:[\s\S]*\s)?(?:-[cer]\b|--eval\b|<<)/i

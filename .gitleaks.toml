@@ -1,14 +1,80 @@
-# Secret scan for pull requests (.forgejo/workflows/pr-gate.yml).
+# Secrets + PII scan configuration for Gitleaks (Go RE2 syntax; no lookarounds).
+# Shared by Forgejo (.forgejo/workflows/pr-gate.yml) and GitHub (.github/workflows/secrets-and-pii.yml).
 # Editing this file requires a repository administrator to relax branch protection for that change.
+# Keep all patterns generic — never embed real personal hostnames, emails, or paths here.
+
+title = "omp-safety-judge secrets and PII policy"
 
 [extend]
 useDefault = true
 
-# Synthetic redaction-test fixture in test/safety-judge.test.ts (dummy 1Password-prefixed string used solely to assert redaction)
+# ---------------------------------------------------------------------------
+# PII & local environment leakage rules
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "pii-local-home-path"
+description = "Local user home directory path (/Users/<name>, /home/<name>, C:\\Users\\<name>)"
+regex = '''(?i)(?:/Users/[A-Za-z0-9._-]{2,}|/home/[A-Za-z0-9._-]{2,}|[A-Z]:\\Users\\[A-Za-z0-9._-]{2,})'''
+tags = ["pii", "local-path"]
+  [[rules.allowlists]]
+  description = "Generic documentation placeholder usernames"
+  regexTarget = "match"
+  regexes = [
+    '''(?i)^(?:/Users|/home|[A-Z]:\\Users)[/\\](?:alice|bob|dev|example|runner|ubuntu|user|yourname|youruser)$''',
+  ]
+
+[[rules]]
+id = "pii-private-lan-or-tailscale-ip"
+description = "RFC1918 private LAN or Tailscale CGNAT (100.64.0.0/10) IPv4 address"
+regex = '''\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b'''
+tags = ["pii", "network"]
+
+[[rules]]
+id = "pii-tailscale-or-lan-hostname"
+description = "Tailscale MagicDNS (*.ts.net) or local LAN hostname (*.local, *.lan, *.home.arpa, *.localdomain)"
+regex = '''(?i)\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9-]+)*\.(?:ts\.net|local|lan|home\.arpa|localdomain)\b'''
+tags = ["pii", "network"]
+  [[rules.allowlists]]
+  description = "Dotenv local filename (.env.local)"
+  regexTarget = "match"
+  regexes = [
+    '''(?i)^env\.local$''',
+  ]
+
+[[rules]]
+id = "pii-email-address"
+description = "Personal or real email address"
+regex = '''(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b'''
+tags = ["pii", "email"]
+  [[rules.allowlists]]
+  description = "RFC 2606 / RFC 6761 synthetic domains, .internal SSH test fixtures, and GitHub noreply addresses"
+  regexTarget = "match"
+  regexes = [
+    '''(?i)@(?:[A-Za-z0-9-]+\.)*(?:example\.(?:com|org|net)|example|internal|invalid|localhost|test)$''',
+    '''(?i)@users\.noreply\.github\.com$''',
+  ]
+
+[[rules]]
+id = "pii-onepassword-reference"
+description = "1Password op:// vault/item reference"
+regex = '''\bop://[A-Za-z0-9._/-]+'''
+tags = ["pii", "secrets"]
+
+[[rules]]
+id = "pii-us-ssn"
+description = "Potential US Social Security Number (NNN-NN-NNNN)"
+regex = '''\b[0-8]\d{2}-\d{2}-\d{4}\b'''
+tags = ["pii"]
+
+# ---------------------------------------------------------------------------
+# Narrow repo-specific allowlists for built-in secret rules
+# ---------------------------------------------------------------------------
+
 [[rules]]
 id = "generic-api-key"
-
-[[rules.allowlists]]
-description = "Synthetic dummy token literal in redaction unit test"
-regexTarget = "line"
-regexes = ['''ops_1234567890abcdef''']
+  [[rules.allowlists]]
+  description = "Synthetic dummy token literal in redaction unit test"
+  paths = ['''(?:^|/)test/safety-judge\.test\.ts$''']
+  regexTarget = "line"
+  regexes = ['''ops_1234567890abcdef''']

@@ -66,7 +66,7 @@ jobs:
                 printf 'Unsupported newline in path: %q\n' "$path" >&2
                 exit 1
                 ;;
-              .forgejo/workflows/*|.gitleaks.toml)
+              .forgejo/workflows/*|.github/workflows/*|.gitleaks.toml)
                 printf 'Protected delivery path requires administrator review: %s\n' "$path" >&2
                 exit 1
                 ;;
@@ -74,7 +74,7 @@ jobs:
             printf '%s\n' "$path" >> /tmp/changed-paths
           done < /tmp/changed-paths.z
 
-      - name: Scan pull-request commits for secrets
+      - name: Scan pull-request commits for secrets and PII
         uses: docker://zricethezav/gitleaks@sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46
         env:
           GITHUB_TOKEN: ""

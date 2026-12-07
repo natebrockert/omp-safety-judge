@@ -1,0 +1,52 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "timezone": "America/Denver",
+  "schedule": [
+    "* 14-18 * * 1"
+  ],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "groupName": null,
+    "schedule": []
+  },
+  "enabledManagers": [
+    "npm"
+  ],
+  "includePaths": [
+    "package.json",
+    "bun.lock"
+  ],
+  "prConcurrentLimit": 1,
+  "prHourlyLimit": 1,
+  "branchConcurrentLimit": 1,
+  "automerge": false,
+  "platformAutomerge": false,
+  "separateMajorMinor": true,
+  "prHeader": "## Summary",
+  "prFooter": "## Verification\n\nThe required `OMP Safety Judge PR gate / OMP Safety Judge PR gate (pull_request_target)` must pass on this exact head and current base (`bun install --frozen-lockfile`, `bun run typecheck`, `bun test`, and gitleaks). See the PR checks for results; PR creation is not verification.\n\n## State impact\n\nDependency versions and `bun.lock` only.",
+  "packageRules": [
+    {
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "Bun/TypeScript non-major dependencies"
+    },
+    {
+      "matchPackageNames": [
+        "/^@oh-my-pi\\//"
+      ],
+      "groupName": "OMP packages"
+    },
+    {
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "prPriority": -1
+    }
+  ]
+}

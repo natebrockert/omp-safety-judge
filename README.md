@@ -172,6 +172,9 @@ Tool call
 | Extra protected paths (`.env`, `.env.<suffix>`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`) | — | — | Hard-locked |
 | Judge min `P(allow)` threshold | `55%` | `60%` | `75%` |
 | Judge outside-workspace `write`/`edit`/`ast_edit` | No | Yes | Yes |
+| Mutating `lsp` workspace edits (`rename`, `codeAction`, `format`) | Fast-allow *(in-workspace)* | Judged *(per-action grant)* | One-time binary confirm |
+| `proc://` control (`kill`, `mode`, stdin) | Fast-allow | Judged *(scoped grant)* | Judged *(no Always grant)* |
+| Intra-session `agent://` messaging *(peers/controls still gated)* | Fast-allow | Fast-allow | Fast-allow |
 | Judge outer SSH/SCP/SFTP & non-destructive Docker | No *(nested `rm`/SQL still caught)* | Yes *(verified read-only SSH fast-allows)* | Yes *(verified read-only SSH fast-allows)* |
 | Judge normal `git push`, mutating `curl`/`wget`, package installs | No | No | Yes |
 | `"Always allow"` persistent grants | Allowed | Allowed | Disabled & ignored |

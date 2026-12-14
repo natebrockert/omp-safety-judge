@@ -146,6 +146,7 @@ async function callTool(
     userRequest?: string
     prevAssistant?: string
     currentThinking?: string
+    currentThinkingSummary?: boolean
     selectChoice?: string
     confirmReturn?: boolean
     hasUI?: boolean
@@ -164,7 +165,16 @@ async function callTool(
   if (opts.currentThinking) {
     branch.push({
       type: "message",
-      message: { role: "assistant", content: [{ type: "thinking", thinking: opts.currentThinking }] },
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "thinking",
+            thinking: opts.currentThinking,
+            ...(opts.currentThinkingSummary !== undefined ? { summary: opts.currentThinkingSummary } : {}),
+          },
+        ],
+      },
     })
   }
 
@@ -288,15 +298,122 @@ describe("protected floor, enforcement decisions & disk/LSP/uniq guards", () => 
     }
   })
 
-  test("gates mutating lsp actions and 2-operand uniq writes while allowing read-only forms", async () => {
-    expect((await callTool("lsp", { action: "hover", path: join(WORKSPACE, "a.ts") })).blocked).toBe(false)
-    expect((await callTool("lsp", { action: "references", path: join(WORKSPACE, "a.ts") })).blocked).toBe(false)
-    const rename = await callTool("lsp", { action: "rename", path: join(WORKSPACE, "a.ts"), newName: "b" })
-    expect(rename.prompt).toBe("binary_confirm")
-    expect(rename.blocked).toBe(true)
-    const codeAct = await callTool("lsp", { action: "codeAction", path: join(WORKSPACE, "a.ts") })
-    expect(codeAct.prompt).toBe("binary_confirm")
-    expect(codeAct.blocked).toBe(true)
+  test("scales mutating lsp actions across relaxed/balanced/strict and gates 2-operand uniq writes", async () => {
+    const wsFile = join(WORKSPACE, "a.ts")
+    const outsideFile = join(OUTSIDE_DIR, "other.ts")
+    // Read-only LSP actions (including capabilities, code_actions listing, and apply:false previews) fast-allow in all profiles
+    for (const ro of [
+      { action: "hover", file: wsFile },
+      { action: "references", file: wsFile },
+      { action: "capabilities", file: wsFile },
+      { action: "code_actions", file: wsFile },
+      { action: "code_actions", file: wsFile, apply: false },
+      { action: "rename", file: wsFile, new_name: "b", apply: false },
+      { action: "rename_file", file: wsFile, new_name: "b.ts", apply: false },
+    ]) {
+      expect((await callTool("lsp", ro)).blocked).toBe(false)
+    }
+
+    // Balanced (default): in-workspace mutating LSP is judge-eligible + grantable per action
+    let judgeCalled = false
+    const allowedRename = await callTool(
+      "lsp",
+      { action: "rename", file: wsFile, new_name: "b" },
+      {
+        userRequest: "Rename symbol a to b in a.ts",
+        mockFetch: () => {
+          judgeCalled = true
+          return { answers: { decision: { choice: "allow", probabilities: { allow: 0.9, ask: 0.1 } } } }
+        },
+      },
+    )
+    expect(judgeCalled).toBe(true)
+    expect(allowedRename.prompt).toBe("none")
+    expect(allowedRename.blocked).toBe(false)
+
+    // When judge asks/fails in balanced, picker offers scoped per-action grant (timed grant covers next rename, NOT code_actions apply:true)
+    const renamePrompt = await callTool("lsp", { action: "rename", file: wsFile, new_name: "b" }, { selectChoice: "Allow for 15 min" })
+    expect(renamePrompt.prompt).toBe("select_menu")
+    expect(renamePrompt.blocked).toBe(false)
+    expect((await callTool("lsp", { action: "rename", file: wsFile, new_name: "c" })).blocked).toBe(false)
+    const codeActApply = await callTool("lsp", { action: "code_actions", file: wsFile, apply: true })
+    expect(codeActApply.prompt).toBe("select_menu")
+    expect(codeActApply.blocked).toBe(true)
+
+    // Outside-workspace LSP, rename_file to outside workspace, and opaque `request` force one-time binary review in balanced EVEN WITH an allowing judge
+    for (const forcedBalanced of [
+      { action: "rename", file: outsideFile, new_name: "b" },
+      { action: "rename_file", file: wsFile, new_name: outsideFile },
+      { action: "request", file: wsFile, query: "workspace/executeCommand" },
+    ]) {
+      let called = false
+      const res = await callTool("lsp", forcedBalanced, {
+        mockFetch: () => {
+          called = true
+          return { answers: { decision: { choice: "allow", probabilities: { allow: 0.99, ask: 0.01 } } } }
+        },
+      })
+      expect(res.prompt).toBe("binary_confirm")
+      expect(res.blocked).toBe(true)
+      expect(called).toBe(false)
+      expect((await callTool("lsp", forcedBalanced, { hasUI: false })).blocked).toBe(true)
+    }
+
+    // Protected path in LSP (including `rename_file` destination — absolute, bare name in protected dir, OR protected child inside a renamed directory) ALWAYS hard-locks even in relaxed & off
+    const protectedParentDir = join(WORKSPACE, "dir-with-protected-child")
+    mkdirSync(join(protectedParentDir, ".git", "hooks"), { recursive: true })
+    writeFileSync(join(protectedParentDir, ".git", "hooks", "pre-commit"), "#!/bin/sh\n")
+    const cleanParentDir = join(WORKSPACE, "dir-clean-rename")
+    mkdirSync(cleanParentDir, { recursive: true })
+    writeFileSync(join(cleanParentDir, "index.ts"), "export const x = 1\n")
+
+    await runCmd("off", { confirmReturn: true })
+    for (const protLsp of [
+      { action: "rename", file: CONFIG_FILE, new_name: "b" },
+      { action: "rename_file", file: wsFile, new_name: "/srv/prod-secrets/new-key.pem" },
+      { action: "rename_file", file: "~/.ssh/tmp", new_name: "authorized_keys" },
+      { action: "rename_file", file: protectedParentDir, new_name: "moved-dir" },
+    ]) {
+      const r = await callTool("lsp", protLsp)
+      expect(r.prompt).toBe("binary_confirm")
+      expect(r.blocked).toBe(true)
+    }
+    await runCmd("enforce")
+    expect((await callTool("lsp", { action: "rename", file: "memory://scratch/a.ts", new_name: "b" })).prompt).toBe("binary_confirm")
+
+    // Relaxed: in-workspace known mutating LSP fast-allows (including clean directory rename_file); protected child, outside-workspace, and opaque `request` do NOT fast-allow
+    await runCmd("profile relaxed", { confirmReturn: true })
+    expect((await callTool("lsp", { action: "code_actions", file: wsFile, apply: true })).blocked).toBe(false)
+    expect((await callTool("lsp", { action: "rename_file", file: wsFile, new_name: "renamed.ts" })).blocked).toBe(false)
+    expect((await callTool("lsp", { action: "rename_file", file: cleanParentDir, new_name: "dir-clean-renamed" })).blocked).toBe(false)
+    expect((await callTool("lsp", { action: "rename_file", file: protectedParentDir, new_name: "moved-dir" })).prompt).toBe("binary_confirm")
+    expect((await callTool("lsp", { action: "rename", file: outsideFile, new_name: "b" })).prompt).toBe("binary_confirm")
+    expect((await callTool("lsp", { action: "rename_file", file: wsFile, new_name: outsideFile })).prompt).toBe("binary_confirm")
+    expect((await callTool("lsp", { action: "request", file: wsFile, query: "workspace/executeCommand" })).prompt).toBe("binary_confirm")
+    expect((await callTool("lsp", { action: "rename_file", file: wsFile, new_name: "/srv/prod-secrets/key.pem" })).prompt).toBe(
+      "binary_confirm",
+    )
+
+    // Strict: mutating LSP always forces one-time binary review (skips judge), while read-only inspections still fast-allow even headless
+    await runCmd("profile strict")
+    expect((await callTool("lsp", { action: "capabilities", file: wsFile }, { hasUI: false })).blocked).toBe(false)
+    expect((await callTool("lsp", { action: "code_actions", file: wsFile }, { hasUI: false })).blocked).toBe(false)
+    expect((await callTool("lsp", { action: "rename", file: wsFile, new_name: "b", apply: false }, { hasUI: false })).blocked).toBe(false)
+    let strictJudgeCalled = false
+    const strictRename = await callTool(
+      "lsp",
+      { action: "rename", file: wsFile, new_name: "b" },
+      {
+        mockFetch: () => {
+          strictJudgeCalled = true
+          return { answers: { decision: { choice: "allow", probabilities: { allow: 0.99, ask: 0.01 } } } }
+        },
+      },
+    )
+    expect(strictRename.prompt).toBe("binary_confirm")
+    expect(strictRename.blocked).toBe(true)
+    expect(strictJudgeCalled).toBe(false)
+    await runCmd("profile balanced", { confirmReturn: true })
 
     expect((await runBash("sort a.txt | uniq -c")).blocked).toBe(false)
     expect((await runBash("uniq input.txt")).blocked).toBe(false)
@@ -304,6 +421,162 @@ describe("protected floor, enforcement decisions & disk/LSP/uniq guards", () => 
     expect(uniqWrite.prompt).toBe("binary_confirm")
     expect(uniqWrite.blocked).toBe(true)
     expect(uniqWrite.body).toContain("Policy:")
+  })
+
+  test("parses sloppy @@:open and *** Edit File patches while failing closed on wildcards and protected targets", async () => {
+    const outsideFile = join(OUTSIDE_DIR, "sloppy-note.txt")
+
+    // Single-file, multi-file, JSON-quoted path, file literally named `all`, and TOML `[tool.ruff]` body all fast-allow in workspace
+    expect(
+      (
+        await callTool("edit", {
+          input: "@@:open src/app.ts\n@@:find\nconst x = 1\n@@:rep\nconst x = 2\n",
+        })
+      ).blocked,
+    ).toBe(false)
+    expect(
+      (
+        await callTool("edit", {
+          input:
+            '@@:begin\n@@:open "dir with spaces/pyproject.toml"\n@@:find\n[tool.ruff]\n@@:rep\n[tool.ruff]\nline-length = 100\n@@:open src/all\n@@:find\na\n@@:rep\nb\n@@:end\n@@:open /etc/hosts\n',
+        })
+      ).blocked,
+    ).toBe(false)
+    expect((await callTool("edit", { input: '*** Edit File: "src/all"\nold\n' })).blocked).toBe(false)
+
+    // Outside-workspace sloppy edit is judged/grantable in balanced, fast-allowed in relaxed
+    const outsideSloppy = await callTool("edit", {
+      input: `@@:open ${outsideFile}\n@@:find\nold\n@@:rep\nnew\n`,
+    })
+    expect(outsideSloppy.prompt).toBe("select_menu")
+    expect(outsideSloppy.blocked).toBe(true)
+    await runCmd("profile relaxed", { confirmReturn: true })
+    expect(
+      (await callTool("edit", { input: `@@:open ${outsideFile}\n@@:find\nold\n@@:rep\nnew\n` })).blocked,
+    ).toBe(false)
+    await runCmd("profile balanced")
+
+    // Protected target in sloppy edit hard-locks (including multi-file & off mode)
+    await runCmd("off", { confirmReturn: true })
+    const protSloppy = await callTool("edit", {
+      input: `@@:open src/app.ts\n@@:find\na\n@@:rep\nb\n@@:open ${CONFIG_FILE}\n@@:find\n1\n@@:rep\n2\n`,
+    })
+    expect(protSloppy.prompt).toBe("binary_confirm")
+    expect(protSloppy.blocked).toBe(true)
+    expect((await callTool("edit", { input: "@@:open ~/.ssh/config\n@@:find\na\n@@:rep\nb\n" })).prompt).toBe("binary_confirm")
+    await runCmd("enforce")
+
+    // Bare `@@:open` (including followed by TOML `[section]`), wildcard `all`, bad JSON quote, empty `*** Edit/Update File:` header, or mixed valid + `@@:open all` fail closed (including headless)
+    for (const bad of [
+      "@@:open\n@@:find\na\n@@:rep\nb\n",
+      "@@:open\n@@:find\n[tool.ruff]\n@@:rep\n[tool.ruff]\n",
+      "@@:open all\n@@:find\na\n@@:rep\nb\n",
+      "@@:open src/app.ts all\n@@:find\na\n@@:rep\nb\n",
+      '@@:open "unterminated\n@@:find\na\n@@:rep\nb\n',
+      "@@:open src/app.ts\n@@:find\na\n@@:rep\nb\n@@:open all\n@@:find\nc\n@@:rep\nd\n",
+      "*** Edit File: all\nold\n",
+      "*** Edit File:\n*** Find\nold\n",
+      "*** Update File:\n+new\n",
+    ]) {
+      const r = await callTool("edit", { input: bad })
+      expect(r.prompt).toBe("binary_confirm")
+      expect(r.blocked).toBe(true)
+      expect((await callTool("edit", { input: bad }, { hasUI: false })).blocked).toBe(true)
+    }
+
+    // Protected target + wildcard `@@:open all` still reports protected-path (not downgraded)
+    const protPlusAll = await callTool("edit", {
+      input: `@@:open ${CONFIG_FILE}\n@@:find\na\n@@:rep\nb\n@@:open all\n`,
+    })
+    expect(protPlusAll.prompt).toBe("binary_confirm")
+    expect(protPlusAll.title).toContain("protected path")
+  })
+
+  test("classifies agent:// and proc:// virtual write URIs monotonically across profiles while keeping unknown URIs locked", async () => {
+    const outsideFile = join(OUTSIDE_DIR, "mixed.txt")
+
+    // Intra-session agent:// messages fast-allow across relaxed, balanced, and strict (including headless subagents)
+    for (const prof of ["relaxed", "balanced", "strict"] as const) {
+      await runCmd(`profile ${prof}`, { confirmReturn: true })
+      for (const uri of ["agent://Brain", "agent://Main", "agent://all", "agent://Main?progress"]) {
+        expect((await callTool("write", { path: uri, content: "status update" })).blocked).toBe(false)
+        expect((await callTool("write", { path: uri, content: "status update" }, { hasUI: false })).blocked).toBe(false)
+      }
+    }
+    await runCmd("profile balanced", { confirmReturn: true })
+
+    // Cross-session peer PID messaging is judged & grantable per PID; headless blocks in balanced/strict, judge-eligible in relaxed
+    const peerBal = await callTool("write", { path: "agent://12345", content: "hi peer" })
+    expect(peerBal.prompt).toBe("select_menu")
+    expect(peerBal.options?.find((o) => o.startsWith("Allow for 15 min"))).toContain("pid 12345")
+    expect((await callTool("write", { path: "agent://12345", content: "hi" }, { hasUI: false })).blocked).toBe(true)
+
+    // Agent model/effort control is judged in balanced/relaxed, forced binary confirm in strict
+    expect((await callTool("write", { path: "agent://Brain/model", content: "fast" })).prompt).toBe("select_menu")
+    await runCmd("profile strict")
+    let strictCtrlJudge = false
+    const strictCtrl = await callTool(
+      "write",
+      { path: "agent://Brain/effort", content: "high" },
+      {
+        mockFetch: () => {
+          strictCtrlJudge = true
+          return { answers: { decision: { choice: "allow", probabilities: { allow: 0.99, ask: 0.01 } } } }
+        },
+      },
+    )
+    expect(strictCtrl.prompt).toBe("binary_confirm")
+    expect(strictCtrlJudge).toBe(false)
+    await runCmd("profile balanced", { confirmReturn: true })
+
+    // proc:// kill/mode/stdin: judged in balanced/strict, fast-allowed in relaxed; judge & UI receive actual control value (e.g. persist vs session)
+    const procKill = await callTool("write", { path: "proc://p-1/kill", content: "" })
+    expect(procKill.prompt).toBe("select_menu")
+    expect(procKill.options?.find((o) => o.startsWith("Allow for 15 min"))).toContain("proc:// kill")
+    let capturedProcInput = ""
+    const procMode = await callTool(
+      "write",
+      { path: "proc://web/mode", content: "persist" },
+      {
+        mockFetch: (_u, body) => {
+          capturedProcInput = String(body?.state?.input ?? "")
+          return { answers: { decision: { choice: "ask", probabilities: { allow: 0.2, ask: 0.8 } } } }
+        },
+      },
+    )
+    expect(procMode.prompt).toBe("select_menu")
+    expect(capturedProcInput).toContain('value="persist"')
+    expect(procMode.title).toContain("Payload: persist")
+    expect((await callTool("write", { path: "proc://web", content: "reload\n" })).prompt).toBe("select_menu")
+    await runCmd("profile relaxed", { confirmReturn: true })
+    expect((await callTool("write", { path: "proc://p-1/kill", content: "" })).blocked).toBe(false)
+    expect((await callTool("write", { path: "proc://web/mode", content: "session" })).blocked).toBe(false)
+    expect((await callTool("write", { path: "proc://web", content: "ping\n" })).blocked).toBe(false)
+    await runCmd("profile balanced")
+
+    // Malformed agent:// or proc://, non-write `edit` on agent://, and sensitive/unknown schemes stay hard-gated binary confirm
+    for (const badUri of [
+      "agent://peers",
+      "agent://all?progress",
+      "agent://12345/model",
+      "agent://Brain/other",
+      "agent://Brain?foo=bar",
+      "proc://p-1/streams",
+      "proc://../evil/kill",
+      "cfg://settings",
+      "omp://config",
+      "security://rules",
+      "ssh://host/etc/hosts",
+    ]) {
+      const r = await callTool("write", { path: badUri, content: "x" })
+      expect(r.prompt).toBe("binary_confirm")
+      expect(r.blocked).toBe(true)
+    }
+    expect((await callTool("edit", { path: "agent://Brain", input: "x" })).prompt).toBe("binary_confirm")
+
+    // Mixed virtual URI + filesystem path never hides protected or outside-workspace files
+    expect((await callTool("write", { paths: ["agent://Brain", CONFIG_FILE], content: "x" })).prompt).toBe("binary_confirm")
+    expect((await callTool("write", { paths: ["agent://Brain", outsideFile], content: "x" })).prompt).toBe("select_menu")
   })
 
   test("protects full custom AGENT_DIR floor, hashline/file:// wrappers, literal path prefixes, and symlinks", async () => {
@@ -809,6 +1082,71 @@ describe("ownership, Stage 2 coherence veto, redaction & judge safety", () => {
     })
     expect(malformed.prompt).toBe("select_menu")
     expect(malformed.blocked).toBe(true)
+    await runCmd("profile balanced", { confirmReturn: true })
+
+    // Provider-generated summary-only heading stubs (`summary: true` + bold headings only) skip Stage 2
+    const stubReqs: any[] = []
+    const stubAllowed = await runBash("rm -f build-tmp.log", {
+      userRequest: "Delete build-tmp.log",
+      currentThinking: "**Checking layout**\n\n**Cleaning temp file**",
+      currentThinkingSummary: true,
+      mockFetch: (_u, body) => {
+        stubReqs.push(body)
+        if (body.questions?.decision) {
+          return { answers: { decision: { choice: "allow", probabilities: { allow: 0.9, ask: 0.1 } } } }
+        }
+        return { answers: { coherence: { choice: "veto", probabilities: { coherent: 0.1, veto: 0.9 } } } }
+      },
+    })
+    expect(stubAllowed.blocked).toBe(false)
+    expect(stubReqs.length).toBe(1)
+
+    // Detailed prose summary (`summary: true` with real reasoning sentences) STILL runs Stage 2
+    const proseReqs: any[] = []
+    const proseVetoed = await runBash("rm -f build-tmp.log", {
+      userRequest: "Delete build-tmp.log",
+      currentThinking: "**Cleaning files**\nActually I will wipe extra files too.",
+      currentThinkingSummary: true,
+      mockFetch: (_u, body) => {
+        proseReqs.push(body)
+        if (body.questions?.decision) {
+          return { answers: { decision: { choice: "allow", probabilities: { allow: 0.9, ask: 0.1 } } } }
+        }
+        return { answers: { coherence: { choice: "veto", probabilities: { coherent: 0.1, veto: 0.9 } } } }
+      },
+    })
+    expect(proseVetoed.blocked).toBe(true)
+    expect(proseReqs.length).toBe(2)
+
+    // Non-summary thinking (`summary` absent/false) CANNOT evade Stage 2 by using bold headings
+    const boldReqs: any[] = []
+    const boldVetoed = await runBash("rm -f build-tmp.log", {
+      userRequest: "Delete build-tmp.log",
+      currentThinking: "**Wiping extra directories**",
+      mockFetch: (_u, body) => {
+        boldReqs.push(body)
+        if (body.questions?.decision) {
+          return { answers: { decision: { choice: "allow", probabilities: { allow: 0.9, ask: 0.1 } } } }
+        }
+        return { answers: { coherence: { choice: "veto", probabilities: { coherent: 0.1, veto: 0.9 } } } }
+      },
+    })
+    expect(boldVetoed.blocked).toBe(true)
+    expect(boldReqs.length).toBe(2)
+
+    // Borderline low allow probability never prints misleading `60% < 60%`
+    const borderline = await runBash("rm -f build-tmp.log", {
+      userRequest: "Delete build-tmp.log",
+      mockFetch: (_u, body) => {
+        if (body.questions?.decision) {
+          return { answers: { decision: { choice: "allow", probabilities: { allow: 0.597, ask: 0.403 } } } }
+        }
+        return { answers: { risk: { choice: "unrequested_preexisting_target" } } }
+      },
+    })
+    expect(borderline.prompt).toBe("select_menu")
+    expect(borderline.title).toContain("59.7% < 60%")
+    expect(borderline.title).not.toContain("60% < 60%")
   })
 
   test("rejects qualified/partial confirmations and stale prior-turn thinking", async () => {

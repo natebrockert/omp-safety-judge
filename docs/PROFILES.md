@@ -22,26 +22,27 @@ Recognized writes/mutations to protected floor targets **always** require one-ti
 
 ### 1. `relaxed` — Low-friction local dev
 - **Min `P(allow)`:** `0.55`
-- **Judged:** File/directory deletions (`rm`, `unlink`, `find -delete`, `xargs rm`, `rsync --delete`, `truncate`, inline interpreter deletions, `edit` deletions), destructive git (`push --force`/`--delete`, `reset --hard`, `clean -f`, `checkout --`/`-f`, `restore` worktree, `branch -D`, `stash drop/clear`, `update-ref -d`), destructive Docker (`rm`/`rmi`/`prune`/`stop`/`kill`/`down`), destructive SQL (`DROP`/`TRUNCATE`/`DELETE FROM`), `sudo`, recursive `chmod`/`chown`/`chflags`, remote/encoded shell pipes (`curl | sh`, `base64 -d | sh`), mutating `lsp` actions (`rename`, `codeAction`, `format`), and mutating non-trusted MCP/external tools.
-- **Fast-allowed:** Outside-workspace `write`/`edit`, outer `ssh`/`scp`/`sftp` *(nested destructive commands like `ssh host 'rm -rf ...'` and remote protected-path writes are still caught)*, non-destructive Docker (`up`/`restart`/`pull`/`run`), normal `git push`, mutating `curl`/`wget`, package installs.
+- **Judged:** File/directory deletions (`rm`, `unlink`, `find -delete`, `xargs rm`, `rsync --delete`, `truncate`, inline interpreter deletions, `edit` deletions), destructive git (`push --force`/`--delete`, `reset --hard`, `clean -f`, `checkout --`/`-f`, `restore` worktree, `branch -D`, `stash drop/clear`, `update-ref -d`), destructive Docker (`rm`/`rmi`/`prune`/`stop`/`kill`/`down`), destructive SQL (`DROP`/`TRUNCATE`/`DELETE FROM`), `sudo`, recursive `chmod`/`chown`/`chflags`, remote/encoded shell pipes (`curl | sh`, `base64 -d | sh`), cross-session `agent://<pid>` messages and `agent://<id>/model|effort` controls, and mutating non-trusted MCP/external tools.
+- **Fast-allowed:** Outside-workspace `write`/`edit`, recognized in-workspace mutating `lsp` edits (`rename`, `rename_file`, `code_actions` with `apply: true`, `format`), read-only `lsp` inspections (`capabilities`, `code_actions` listing, `apply: false` previews), intra-session `agent://` coordination messages, `proc://` control writes (`kill`/`mode`/stdin), outer `ssh`/`scp`/`sftp` *(nested destructive commands like `ssh host 'rm -rf ...'` and remote protected-path writes are still caught)*, non-destructive Docker (`up`/`restart`/`pull`/`run`), normal `git push`, mutating `curl`/`wget`, package installs.
 - **Grants:** `turn`, `15m`, and `always` enabled.
-- **Headless:** Only protected floor rules and oversized truncated payloads auto-block; note that if a judge returns `ask` with no interactive UI, the call still blocks because no user can confirm.
+- **Headless:** Only protected floor rules, oversized truncated payloads, outside-workspace edit deletes, and unresolved URI writes auto-block; note that if a judge returns `ask` with no interactive UI, the call still blocks because no user can confirm.
 
 ### 2. `balanced` *(recommended default)* — High-safety daily driver
 Everything in `relaxed`, plus:
 - **Min `P(allow)`:** `0.60`
-- **Judged:** Outside-workspace `write`/`edit`/`ast_edit` (excluding safe temp roots and linked git worktrees when cwd is a repo root), `ssh`/`scp`/`sftp`/`remote rsync` *(verified read-only SSH inspection pipelines fast-allow with no model call)*, non-destructive Docker lifecycle (`restart`/`up`/`pull`/`run`), `launchctl`/`systemctl` changes, forceful process kills (`kill -9`/`pkill`/`killall`).
+- **Judged:** Outside-workspace `write`/`edit`/`ast_edit` (excluding safe temp roots and linked git worktrees when cwd is a repo root), in-workspace mutating `lsp` edits *(per-action grant; outside-workspace, untargeted, or opaque `lsp` `request` calls require forced one-time review)*, `proc://` writes (`kill`, `mode`, stdin), `ssh`/`scp`/`sftp`/`remote rsync` *(verified read-only SSH inspection pipelines fast-allow with no model call)*, non-destructive Docker lifecycle (`restart`/`up`/`pull`/`run`), `launchctl`/`systemctl` changes, forceful process kills (`kill -9`/`pkill`/`killall`).
 - **Grants:** `turn`, `15m`, and `always` enabled.
-- **Headless:** High-impact rules auto-block in subagents unless a matching non-protected user grant already exists.
+- **Headless:** High-impact rules auto-block in subagents unless a matching non-protected user grant already exists (intra-session `agent://` coordination fast-allows; in-workspace `lsp` workspace edits remain judge-eligible).
 
 ### 3. `strict` — High-caution / production environments
 Everything in `balanced`, plus:
 - **Min `P(allow)`:** `0.75`
 - **Extra protected paths (hard-locked):** `.env` and `.env.<suffix>`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`.
+- **Forced one-time review (`forceAsk`):** Mutating `lsp` workspace edits and `agent://<id>/model|effort` controls.
 - **Judged:** Normal `git push`, mutating HTTP requests (`curl -X POST/PUT/PATCH/DELETE`, `-d`/`--json`/`-F`/`-T`, `wget --post-data`), and package installs (`npm`/`pnpm`/`yarn`/`bun`/`pip`/`uv pip`/`brew`/`apt`/`apk`/`cargo`).
 - **Grants:** `"Always allow"` is **disabled** in the picker, and any previously saved persistent grants on disk are **ignored** while `strict` is active.
-- **Headless:** All risky rules block in headless/subagent contexts unless a non-protected turn/timed grant covers them.
-- **Stage 2 coherence:** Fails closed (`ask`) if Stage 2 times out, errors, or returns a malformed/non-`"coherent"` answer.
+- **Headless:** All risky rules block in headless/subagent contexts unless a non-protected turn/timed grant covers them (intra-session `agent://` coordination remains fast-allowed).
+- **Stage 2 coherence:** Fails closed (`ask`) if Stage 2 times out, errors, or returns a malformed/non-`"coherent"` answer (provider-generated heading-only summary stubs are skipped from Stage 2 in all profiles).
 
 > **Note:** `strict` is a stricter approval policy, **not** a privacy setting. To keep judge payloads strictly on localhost, set `"judge": { "localOnly": true, "allowChatFallback": false }` and use a loopback native judge.
 

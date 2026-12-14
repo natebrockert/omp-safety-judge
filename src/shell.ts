@@ -1,6 +1,6 @@
 // Quote-, heredoc-, and substitution-aware shell tokenizer, statement splitter, and nested-script extractor.
 import { basename } from "node:path"
-import { extractTargetPaths } from "./paths.ts"
+import { extractTargetPaths, hasNonFileUriScheme } from "./paths.ts"
 import { HEREDOC_EXEC_BINS, SSH_BOOL_FLAGS, SSH_VALUE_FLAGS } from "./profiles.ts"
 import {
   SSH_UNSAFE_FLAGS,
@@ -55,6 +55,11 @@ export function stringifyToolInput(toolName: string, input: Record<string, unkno
   if (toolName === "write" || toolName === "edit" || toolName === "ast_edit") {
     const paths = extractTargetPaths(input)
     const size = typeof input.content === "string" ? `${input.content.length} chars` : toolName
+    if (toolName === "write" && typeof input.content === "string" && paths.some((p) => hasNonFileUriScheme(p))) {
+      const compact = input.content.replace(/\s+/g, " ").trim()
+      const valuePart = compact ? ` value=${JSON.stringify(compact.slice(0, 240))}` : " value=\"\""
+      return `paths=[${paths.join(", ") || "(none)"}] (${size})${valuePart}`
+    }
     return `paths=[${paths.join(", ") || "(none)"}] (${size})`
   }
   try {

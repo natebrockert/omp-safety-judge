@@ -1,5 +1,6 @@
 // Risk rule matching, grant scope derivation, and tool_call risk assessment.
-import { basename, dirname } from "node:path"
+import { lstatSync, readdirSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
 import { getActivePolicy, isInsideWorkspaceOrTemp, isProtectedPath } from "./config.ts"
 import {
   isVerifiedReadOnlyScript,
@@ -13,7 +14,16 @@ import {
   stripHeredocBodies,
   stringifyToolInput,
 } from "./shell.ts"
-import { extractTargetPaths, hasNonFileUriScheme, matchesSelfExt, resolveRealTarget } from "./paths.ts"
+import {
+  classifyInternalWriteUri,
+  cleanHashlinePathToken,
+  extractEditTargets,
+  extractTargetPaths,
+  hasNonFileUriScheme,
+  matchesSelfExt,
+  resolveLexical,
+  resolveRealTarget,
+} from "./paths.ts"
 import {
   BASH_RISK_RULES,
   EVAL_DIRECT_RISK_RULES,
@@ -132,12 +142,140 @@ const READONLY_LSP_ACTIONS = new Set([
   "call_hierarchy",
   "signature_help",
   "signaturehelp",
+  "capabilities",
   "status",
   "servers",
   "list",
   "inspect",
   "reload",
 ])
+
+const GRANTABLE_LSP_MUTATION_ACTIONS = new Set([
+  "rename",
+  "rename_file",
+  "renamefile",
+  "code_actions",
+  "code_action",
+  "codeaction",
+  "format",
+])
+
+function isReadOnlyLspCall(action: string, input: Record<string, unknown>): boolean {
+  if (!action) return false
+  if (READONLY_LSP_ACTIONS.has(action)) return true
+  // OMP `code_actions` lists available actions unless `apply: true` is passed
+  if (action === "code_actions" && input.apply !== true) return true
+  // OMP `rename` and `rename_file` return a preview without modifying files when `apply: false`
+  if ((action === "rename" || action === "rename_file" || action === "renamefile") && input.apply === false) return true
+  return false
+}
+
+const MAX_RENAME_DIR_SCAN_ENTRIES = 500
+const MAX_RENAME_DIR_SCAN_DEPTH = 8
+
+function findProtectedChildInRenamedDir(
+  srcPath: string,
+  destPath: string | undefined,
+  cwd: string,
+  policy: ResolvedPolicy,
+): { kind: "self" | "protected" | "unverifiable"; target: string } | null {
+  if (hasNonFileUriScheme(srcPath)) return null
+  const resolvedSrc = resolveRealTarget(srcPath, cwd)
+  let st
+  try {
+    st = lstatSync(resolvedSrc)
+  } catch {
+    return null
+  }
+  if (!st.isDirectory()) return null
+
+  const resolvedDest = destPath && !hasNonFileUriScheme(destPath) ? resolveLexical(destPath, cwd) : undefined
+  const stack: Array<{ dir: string; rel: string; depth: number }> = [{ dir: resolvedSrc, rel: "", depth: 0 }]
+  let scanned = 0
+
+  while (stack.length > 0) {
+    const cur = stack.pop()!
+    if (cur.depth > MAX_RENAME_DIR_SCAN_DEPTH) {
+      return { kind: "unverifiable", target: srcPath }
+    }
+    let entries
+    try {
+      entries = readdirSync(cur.dir, { withFileTypes: true })
+    } catch {
+      return { kind: "unverifiable", target: srcPath }
+    }
+    for (const ent of entries) {
+      scanned++
+      if (scanned > MAX_RENAME_DIR_SCAN_ENTRIES) {
+        return { kind: "unverifiable", target: srcPath }
+      }
+      const childRel = cur.rel ? join(cur.rel, ent.name) : ent.name
+      const childSrc = join(resolvedSrc, childRel)
+      const childDest = resolvedDest ? join(resolvedDest, childRel) : undefined
+      if (matchesSelfExt(childSrc, cwd) || (childDest && matchesSelfExt(childDest, cwd))) {
+        return { kind: "self", target: childSrc }
+      }
+      if (isProtectedPath(childSrc, cwd, policy) || (childDest && isProtectedPath(childDest, cwd, policy))) {
+        return { kind: "protected", target: childSrc }
+      }
+      if (ent.isDirectory() && !ent.isSymbolicLink()) {
+        stack.push({ dir: childSrc, rel: childRel, depth: cur.depth + 1 })
+      }
+    }
+  }
+  return null
+}
+
+function collectLspTargetPaths(
+  action: string,
+  input: Record<string, unknown>,
+  cwd: string,
+): { paths: string[]; missingRequiredTarget: boolean; renamePairs: Array<{ src: string; dest?: string }> } {
+  const paths = extractTargetPaths(input)
+  let missingRequiredTarget = false
+  const renamePairs: Array<{ src: string; dest?: string }> = []
+
+  // For `rename_file`, OMP moves `file` to `new_name` (resolving bare names next to `file`'s directory).
+  if (action === "rename_file" || action === "renamefile") {
+    const sources = [...paths]
+    const rawDest =
+      typeof input.new_name === "string"
+        ? input.new_name.trim()
+        : typeof input.newName === "string"
+          ? input.newName.trim()
+          : ""
+    if (!rawDest) {
+      missingRequiredTarget = true
+      for (const src of sources) renamePairs.push({ src })
+    } else if (hasNonFileUriScheme(rawDest)) {
+      paths.push(rawDest)
+      for (const src of sources) renamePairs.push({ src, dest: rawDest })
+    } else {
+      const cleanedDest = cleanHashlinePathToken(rawDest)
+      if (/[\\/]/.test(cleanedDest) || cleanedDest.startsWith("~")) {
+        if (cleanedDest) paths.push(cleanedDest)
+        if (cleanedDest !== rawDest) paths.push(rawDest)
+        for (const src of sources) renamePairs.push({ src, dest: cleanedDest || rawDest })
+      } else if (sources.length > 0) {
+        for (const src of sources) {
+          if (hasNonFileUriScheme(src)) {
+            renamePairs.push({ src })
+            continue
+          }
+          const resolvedSrc = resolveLexical(src, cwd)
+          const dest = join(dirname(resolvedSrc), cleanedDest || rawDest)
+          paths.push(dest)
+          renamePairs.push({ src, dest })
+        }
+      } else {
+        paths.push(cleanedDest || rawDest)
+        missingRequiredTarget = true
+      }
+    }
+  }
+
+  return { paths: [...new Set(paths)], missingRequiredTarget, renamePairs }
+}
 
 export function assessToolCall(
   toolName: string,
@@ -150,14 +288,15 @@ export function assessToolCall(
   const wsReal = resolveRealTarget(cwd, cwd)
   const wsName = basename(wsReal) || wsReal
 
-  // 0. LSP tool: allow read-only inspection actions, gate workspace-mutating actions (`rename`, `code_action`, `format`, etc.)
+  // 0. LSP tool: allow read-only inspection actions; scale mutating workspace edits monotonically across relaxed -> balanced -> strict
   if (toolName === "lsp") {
     const rawAction = typeof input.action === "string" ? input.action.trim() : ""
     const action = rawAction.toLowerCase()
-    if (action && READONLY_LSP_ACTIONS.has(action)) {
+    if (isReadOnlyLspCall(action, input)) {
       return { risky: false }
     }
-    for (const p of extractTargetPaths(input)) {
+    const { paths: lspPaths, missingRequiredTarget, renamePairs } = collectLspTargetPaths(action, input, cwd)
+    for (const p of lspPaths) {
       if (matchesSelfExt(p, cwd)) {
         return {
           risky: true,
@@ -172,29 +311,9 @@ export function assessToolCall(
         return { risky: true, ruleId: "protected-path", label: `protected path (${p})`, forceAsk: true, protected: true, blockHeadless: true }
       }
     }
-    return {
-      risky: true,
-      ruleId: "lsp-workspace-edit",
-      label: `lsp workspace edit (${rawAction || "unknown"})`,
-      forceAsk: true,
-      blockHeadless: policy.profile.blockHeadlessNonProtected,
-      binaryReason: "LSP workspace edits can modify multiple files — one-time review",
-    }
-  }
-
-  // 1. File-editing tools: write, edit (single & multi-file paths), ast_edit
-  if (toolName === "write" || toolName === "edit" || toolName === "ast_edit") {
-    const paths = extractTargetPaths(input)
-    const rawPatch = typeof input.input === "string" ? input.input : ""
-    if (paths.length === 0) {
-      if (rawPatch && (PROTECTED_TEXT_PAT.test(rawPatch) || classifyProtectedToken(rawPatch, policy) !== null)) {
-        return { risky: true, ruleId: "protected-edit-patch", label: "protected path in edit patch", forceAsk: true, protected: true, blockHeadless: true }
-      }
-      return { risky: true, ruleId: "edit-missing-path", label: `${toolName} missing recognized path`, forceAsk: true, protected: true, blockHeadless: true }
-    }
-    // Always check EVERY target against the immutable/custom protected floor BEFORE any non-protected URI fallback
-    for (const p of paths) {
-      if (matchesSelfExt(p, cwd)) {
+    for (const pair of renamePairs) {
+      const childHit = findProtectedChildInRenamedDir(pair.src, pair.dest, cwd, policy)
+      if (childHit?.kind === "self") {
         return {
           risky: true,
           ruleId: "self-extension",
@@ -204,22 +323,230 @@ export function assessToolCall(
           blockHeadless: true,
         }
       }
-      if (isProtectedPath(p, cwd, policy)) {
-        return { risky: true, ruleId: "protected-path", label: `protected path (${p})`, forceAsk: true, protected: true, blockHeadless: true }
+      if (childHit?.kind === "protected") {
+        return {
+          risky: true,
+          ruleId: "protected-path",
+          label: `protected path inside renamed dir (${childHit.target})`,
+          forceAsk: true,
+          protected: true,
+          blockHeadless: true,
+        }
+      }
+      if (childHit?.kind === "unverifiable") {
+        return {
+          risky: true,
+          ruleId: "protected-path",
+          label: `directory rename too large to verify protected children (${childHit.target})`,
+          forceAsk: true,
+          protected: true,
+          blockHeadless: true,
+        }
       }
     }
-    for (const p of paths) {
+    for (const p of lspPaths) {
       if (hasNonFileUriScheme(p)) {
         return {
           risky: true,
           ruleId: "unresolved-write-uri",
-          label: `unresolved write target (${p})`,
+          label: `unresolved lsp target (${p})`,
+          forceAsk: true,
+          blockHeadless: true,
+          binaryReason: "unresolved URI target — one-time review",
+        }
+      }
+    }
+    const hasOutside = lspPaths.some((p) => !isInsideWorkspaceOrTemp(p, cwd, policy))
+    const isKnownMutation = Boolean(action && GRANTABLE_LSP_MUTATION_ACTIONS.has(action))
+    const isInWorkspaceKnownMutation = Boolean(isKnownMutation && lspPaths.length > 0 && !missingRequiredTarget && !hasOutside)
+
+    if (policy.profileName === "strict") {
+      return {
+        risky: true,
+        ruleId: "lsp-workspace-edit",
+        label: `lsp workspace edit (${rawAction || "unknown"})`,
+        forceAsk: true,
+        blockHeadless: true,
+        binaryReason: "strict profile requires one-time review for LSP workspace edits",
+      }
+    }
+    if (policy.profileName === "relaxed" && isInWorkspaceKnownMutation) {
+      return { risky: false }
+    }
+    const forceOneTime = !isInWorkspaceKnownMutation && policy.profileName !== "relaxed"
+    return {
+      risky: true,
+      ruleId: "lsp-workspace-edit",
+      label: `lsp workspace edit (${rawAction || "unknown"})`,
+      forceAsk: forceOneTime,
+      blockHeadless: forceOneTime || (policy.profile.blockHeadlessNonProtected && !isInWorkspaceKnownMutation),
+      binaryReason: isInWorkspaceKnownMutation
+        ? undefined
+        : !isKnownMutation
+          ? `opaque or unrecognized LSP action (${rawAction || "unknown"}) — one-time review`
+          : hasOutside
+            ? "LSP workspace edit targets outside workspace — one-time review"
+            : "LSP workspace edit missing target path — one-time review",
+      grantCandidate: isInWorkspaceKnownMutation
+        ? {
+            workspace: wsReal,
+            tool: "lsp",
+            scopeId: `lsp:${action}`,
+            label: `lsp ${rawAction} in ${wsName}`,
+          }
+        : undefined,
+    }
+  }
+
+  // 1. File-editing tools: write, edit (single & multi-file paths, sloppy/apply_patch/hashline), ast_edit
+  if (toolName === "write" || toolName === "edit" || toolName === "ast_edit") {
+    const { paths, hasUnresolvedTarget } = extractEditTargets(input)
+    const rawPatch = typeof input.input === "string" ? input.input : typeof input._input === "string" ? input._input : ""
+    // Always check EVERY extracted target against the immutable/custom protected floor BEFORE missing/URI fallbacks
+    for (const p of paths) {
+      if (matchesSelfExt(p, cwd)) {
+        return {
+          risky: true,
+          ruleId: "self-extension",
+          label: "self-extension modification (safety-judge)",
+          forceAsk: true,
+          protected: true,
+          blockHeadless: true,
+        }
+      }
+      if (isProtectedPath(p, cwd, policy)) {
+        return { risky: true, ruleId: "protected-path", label: `protected path (${p})`, forceAsk: true, protected: true, blockHeadless: true }
+      }
+    }
+    if (paths.length === 0 || hasUnresolvedTarget) {
+      if (rawPatch && (PROTECTED_TEXT_PAT.test(rawPatch) || classifyProtectedToken(rawPatch, policy) !== null)) {
+        return { risky: true, ruleId: "protected-edit-patch", label: "protected path in edit patch", forceAsk: true, protected: true, blockHeadless: true }
+      }
+      return {
+        risky: true,
+        ruleId: "edit-missing-path",
+        label: paths.length === 0 ? `${toolName} missing recognized path` : `${toolName} contains unresolved target`,
+        forceAsk: true,
+        protected: true,
+        blockHeadless: true,
+      }
+    }
+    const uriPaths = paths.filter((p) => hasNonFileUriScheme(p))
+    const filePaths = paths.filter((p) => !hasNonFileUriScheme(p))
+
+    let uriAssessment: RiskAssessment | undefined
+    if (uriPaths.length > 0) {
+      if (toolName !== "write") {
+        return {
+          risky: true,
+          ruleId: "unresolved-write-uri",
+          label: `unresolved write target (${uriPaths[0]})`,
           forceAsk: true,
           blockHeadless: true,
           binaryReason: "unresolved URI write target — one-time review",
         }
       }
+      const riskyUris: RiskAssessment[] = []
+      for (const p of uriPaths) {
+        const classified = classifyInternalWriteUri(p)
+        if (classified.kind === "unresolved") {
+          return {
+            risky: true,
+            ruleId: "unresolved-write-uri",
+            label: `unresolved write target (${p})`,
+            forceAsk: true,
+            blockHeadless: true,
+            binaryReason: "unresolved URI write target — one-time review",
+          }
+        }
+        if (classified.kind === "agent-message") {
+          // Intra-session agent coordination (e.g. agent://Brain, agent://Main, agent://all) touches no files or external processes
+          continue
+        }
+        if (classified.kind === "agent-control") {
+          const strictForce = policy.profileName === "strict"
+          riskyUris.push({
+            risky: true,
+            ruleId: "agent-control",
+            label: `agent ${classified.action} change (${p})`,
+            forceAsk: strictForce,
+            blockHeadless: strictForce || policy.profile.blockHeadlessNonProtected,
+            binaryReason: strictForce ? "strict profile requires one-time review for agent model/effort changes" : undefined,
+            grantCandidate: strictForce
+              ? undefined
+              : {
+                  workspace: wsReal,
+                  tool: "write",
+                  scopeId: `agent:control:${classified.action}`,
+                  label: `agent ${classified.action} changes in ${wsName}`,
+                },
+          })
+          continue
+        }
+        if (classified.kind === "agent-peer-message") {
+          riskyUris.push({
+            risky: true,
+            ruleId: "agent-peer-message",
+            label: `cross-session agent message (${p})`,
+            blockHeadless: policy.profile.blockHeadlessNonProtected,
+            grantCandidate: {
+              workspace: wsReal,
+              tool: "write",
+              scopeId: `agent:peer:${classified.target}`,
+              label: `agent peer messages (pid ${classified.target}) in ${wsName}`,
+            },
+          })
+          continue
+        }
+        if (classified.kind === "proc-kill") {
+          if (policy.profileName === "relaxed") continue
+          riskyUris.push({
+            risky: true,
+            ruleId: "proc-kill",
+            label: `process cancel (${p})`,
+            blockHeadless: policy.profile.blockHeadlessNonProtected,
+            grantCandidate: {
+              workspace: wsReal,
+              tool: "write",
+              scopeId: "proc:kill",
+              label: `proc:// kill in ${wsName}`,
+            },
+          })
+          continue
+        }
+        // proc-mode / proc-stdin
+        if (policy.profileName === "relaxed") continue
+        riskyUris.push({
+          risky: true,
+          ruleId: "proc-control",
+          label: classified.kind === "proc-mode" ? `service mode change (${p})` : `service stdin write (${p})`,
+          blockHeadless: policy.profile.blockHeadlessNonProtected,
+          grantCandidate: {
+            workspace: wsReal,
+            tool: "write",
+            scopeId: "proc:control",
+            label: `proc:// service control in ${wsName}`,
+          },
+        })
+      }
+      if (riskyUris.length === 1) {
+        uriAssessment = riskyUris[0]
+      } else if (riskyUris.length > 1) {
+        const primary = riskyUris.find((r) => r.forceAsk) ?? riskyUris[0]
+        uriAssessment = {
+          risky: true,
+          ruleId: primary.ruleId,
+          label: primary.label,
+          forceAsk: riskyUris.some((r) => r.forceAsk),
+          blockHeadless: riskyUris.some((r) => r.blockHeadless),
+          binaryReason: `multiple URI targets require one-time review (${riskyUris.map((r) => r.ruleId).join(" + ")})`,
+        }
+      }
+      if (filePaths.length === 0) {
+        return uriAssessment ?? { risky: false }
+      }
     }
+
     if (rawPatch && /safety-judge(?:\.ts|\.json|-grants\.json)/i.test(rawPatch)) {
       return {
         risky: true,
@@ -232,14 +559,13 @@ export function assessToolCall(
     }
     const outsideDirs = new Set<string>()
     let firstOutside = ""
-    for (const p of paths) {
+    for (const p of filePaths) {
       if (!isInsideWorkspaceOrTemp(p, cwd, policy)) {
         if (!firstOutside) firstOutside = p
         outsideDirs.add(dirname(resolveRealTarget(p, cwd)))
       }
     }
     // Check destructive file deletion BEFORE outside-workspace writes so a write grant can never silently authorize deletion
-    const patchBody = rawPatch || (typeof input._input === "string" ? input._input : "")
     const hasNestedEditDelete =
       Array.isArray(input.edits) &&
       input.edits.some(
@@ -252,33 +578,34 @@ export function assessToolCall(
       input.delete === true ||
       input.op === "delete" ||
       hasNestedEditDelete ||
-      Boolean(patchBody && (/^\*{3}\s+Delete File:/m.test(patchBody) || /^\s*REM\s*$/m.test(patchBody)))
+      Boolean(rawPatch && (/^\*{3}\s+Delete File:/m.test(rawPatch) || /^\s*REM\s*$/m.test(rawPatch)))
+    let fileAssessment: RiskAssessment | undefined
     if (isEditDelete) {
       if (outsideDirs.size > 0) {
-        return {
+        fileAssessment = {
           risky: true,
           ruleId: "edit-file-delete",
           label: `edit file deletion outside workspace (${firstOutside})`,
           blockHeadless: true,
           binaryReason: "file deletion outside workspace — one-time review",
         }
+      } else {
+        fileAssessment = {
+          risky: true,
+          ruleId: "edit-file-delete",
+          label: "edit file deletion",
+          blockHeadless: policy.profileName === "strict",
+          grantCandidate: {
+            workspace: wsReal,
+            tool: "edit",
+            scopeId: "rule:edit file deletion",
+            label: `edit file deletion in ${wsName}`,
+          },
+        }
       }
-      return {
-        risky: true,
-        ruleId: "edit-file-delete",
-        label: "edit file deletion",
-        blockHeadless: policy.profileName === "strict",
-        grantCandidate: {
-          workspace: wsReal,
-          tool: "edit",
-          scopeId: "rule:edit file deletion",
-          label: `edit file deletion in ${wsName}`,
-        },
-      }
-    }
-    if (outsideDirs.size > 0 && policy.profile.judgeOutsideWorkspaceWrites) {
+    } else if (outsideDirs.size > 0 && policy.profile.judgeOutsideWorkspaceWrites) {
       const onlyDir = outsideDirs.size === 1 ? [...outsideDirs][0] : undefined
-      return {
+      fileAssessment = {
         risky: true,
         ruleId: "outside-workspace-write",
         label: `write outside workspace (${firstOutside})`,
@@ -294,7 +621,18 @@ export function assessToolCall(
           : undefined,
       }
     }
-    return { risky: false }
+    if (uriAssessment && fileAssessment) {
+      const primary = uriAssessment.forceAsk ? uriAssessment : fileAssessment
+      return {
+        risky: true,
+        ruleId: primary.ruleId,
+        label: primary.label,
+        forceAsk: Boolean(uriAssessment.forceAsk || fileAssessment.forceAsk),
+        blockHeadless: Boolean(uriAssessment.blockHeadless || fileAssessment.blockHeadless),
+        binaryReason: `multiple risk targets (${uriAssessment.ruleId} + ${fileAssessment.ruleId}) — one-time review`,
+      }
+    }
+    return uriAssessment ?? fileAssessment ?? { risky: false }
   }
 
   // 2. Bash tool

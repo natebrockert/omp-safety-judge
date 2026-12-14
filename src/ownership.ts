@@ -8,7 +8,7 @@ import {
   splitShellStatements,
   stripHeredocBodies,
 } from "./shell.ts"
-import { extractTargetPaths, resolveRealTarget } from "./paths.ts"
+import { extractTargetPaths, hasNonFileUriScheme, resolveRealTarget } from "./paths.ts"
 import { QUALIFIED_CONFIRMATION_PAT, SHORT_CONFIRMATION_PAT } from "./profiles.ts"
 import { clipHeadTail, clipTailBiased, redactSecrets } from "./redact.ts"
 import {
@@ -74,15 +74,30 @@ export function extractTextFromMessageContent(content: unknown): string {
     .trim()
 }
 
+const SUMMARY_HEADING_LINE_PAT = /^\*\*[^*\n]{1,120}\*\*$/
+
+export function isSummaryHeadingOnly(text: string): boolean {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  return lines.length > 0 && lines.every((l) => SUMMARY_HEADING_LINE_PAT.test(l))
+}
+
 export function extractThinkingFromMessageContent(content: unknown): string {
   if (!Array.isArray(content)) return ""
   const parts: string[] = []
   for (const c of content) {
     if (typeof c !== "object" || c === null) continue
-    const block = c as { type?: string; thinking?: unknown; text?: unknown }
+    const block = c as { type?: string; thinking?: unknown; text?: unknown; summary?: unknown }
     if (block.type !== "thinking") continue
     const txt = typeof block.thinking === "string" ? block.thinking : typeof block.text === "string" ? block.text : ""
-    if (txt.trim()) parts.push(txt.trim())
+    const trimmed = txt.trim()
+    if (!trimmed) continue
+    // Provider-generated summary-only headings (e.g. `**Checking layout**` with `summary: true`) carry no reasoning prose
+    // and cause false Stage 2 coherence vetoes; full reasoning (`summary` absent/false) and detailed summaries are preserved.
+    if (block.summary === true && isSummaryHeadingOnly(trimmed)) continue
+    parts.push(trimmed)
   }
   return parts.join("\n").trim()
 }
@@ -117,6 +132,7 @@ export function collectPendingArtifacts(
   // Capture ONLY brand-new local files/folders verified via !existsSync BEFORE execution (pre-existing files are never added)
   if (toolName === "write") {
     for (const p of extractTargetPaths(input)) {
+      if (hasNonFileUriScheme(p)) continue
       if (isProtectedPath(p, cwd, policy)) continue
       const real = resolveRealTarget(p, cwd)
       if (!existsSync(real)) {

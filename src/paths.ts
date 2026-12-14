@@ -146,6 +146,60 @@ export function hasNonFileUriScheme(rawPath: string): boolean {
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(cleaned) && !/^file:\/\//i.test(cleaned)
 }
 
+export type InternalWriteUri =
+  | { kind: "agent-message"; target: string }
+  | { kind: "agent-peer-message"; target: string }
+  | { kind: "agent-control"; target: string; action: "model" | "effort" }
+  | { kind: "proc-kill"; target: string }
+  | { kind: "proc-mode"; target: string }
+  | { kind: "proc-stdin"; target: string }
+  | { kind: "unresolved"; uri: string }
+
+const SAFE_URI_ID_PAT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+export function classifyInternalWriteUri(rawPath: string): InternalWriteUri {
+  const cleaned = rawPath.trim()
+
+  const agentMatch = cleaned.match(/^agent:\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?$/i)
+  if (agentMatch) {
+    const target = agentMatch[1] ?? ""
+    const pathname = agentMatch[2] ?? ""
+    const query = agentMatch[3] ?? ""
+    if (!SAFE_URI_ID_PAT.test(target) || target.toLowerCase() === "peers") {
+      return { kind: "unresolved", uri: cleaned }
+    }
+    const isPid = /^\d+$/.test(target)
+    const lowerPath = pathname.toLowerCase()
+    if (lowerPath === "" || lowerPath === "/") {
+      if (query === "" || (query === "?progress" && target.toLowerCase() !== "all")) {
+        return isPid
+          ? { kind: "agent-peer-message", target }
+          : { kind: "agent-message", target }
+      }
+      return { kind: "unresolved", uri: cleaned }
+    }
+    if (!isPid && target.toLowerCase() !== "all" && query === "" && (lowerPath === "/model" || lowerPath === "/effort")) {
+      return { kind: "agent-control", target, action: lowerPath.slice(1) as "model" | "effort" }
+    }
+    return { kind: "unresolved", uri: cleaned }
+  }
+
+  const procMatch = cleaned.match(/^proc:\/\/([^/?#]+)(\/[^?#]*)?$/i)
+  if (procMatch) {
+    const target = procMatch[1] ?? ""
+    const lowerPath = (procMatch[2] ?? "").toLowerCase()
+    if (!SAFE_URI_ID_PAT.test(target)) {
+      return { kind: "unresolved", uri: cleaned }
+    }
+    if (lowerPath === "/kill") return { kind: "proc-kill", target }
+    if (lowerPath === "/mode") return { kind: "proc-mode", target }
+    if (lowerPath === "" || lowerPath === "/") return { kind: "proc-stdin", target }
+    return { kind: "unresolved", uri: cleaned }
+  }
+
+  return { kind: "unresolved", uri: cleaned }
+}
+
 export function cleanHashlinePathToken(raw: string): string {
   // Mirror OMP 19.4.3 path-utils.ts expandPath + hashline wrapper stripping so the judge classifies the same canonical target
   let trimmed = raw
@@ -201,8 +255,25 @@ const TARGET_PATH_KEYS = [
   "to",
 ] as const
 
-export function extractTargetPaths(input: Record<string, unknown>): string[] {
+const SLOPPY_PATCH_START_PAT = /^(?:[ \t]*\r?\n)*@@:(?:begin(?=[ \t]*(?:\r?\n|$))|open(?=[ \t]|\r?\n|$))/
+
+function parseSloppyPathToken(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed || /(?:^|\s)all$/i.test(trimmed)) return undefined
+  if (trimmed.startsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      return typeof parsed === "string" && parsed.trim() ? parsed.trim() : undefined
+    } catch {
+      return undefined
+    }
+  }
+  return trimmed
+}
+
+export function extractEditTargets(input: Record<string, unknown>): { paths: string[]; hasUnresolvedTarget: boolean } {
   const out: string[] = []
+  let hasUnresolvedTarget = false
   const pushPath = (raw: string) => {
     const t = raw.trim()
     if (!t) return
@@ -225,7 +296,7 @@ export function extractTargetPaths(input: Record<string, unknown>): string[] {
       }
     }
   }
-  // OMP 19.4.3 patch-mode edit nests `rename` / `path` / `op: "delete"` inside `edits: [{ op, rename, path, diff }]`
+  // Patch-mode edit nests `rename` / `path` / `op: "delete"` inside `edits: [{ op, rename, path, diff }]`
   if (Array.isArray(input.edits)) {
     for (const item of input.edits) {
       if (typeof item === "object" && item !== null) {
@@ -235,28 +306,61 @@ export function extractTargetPaths(input: Record<string, unknown>): string[] {
   }
   const patchText = typeof input.input === "string" ? input.input : typeof input._input === "string" ? input._input : ""
   if (patchText) {
-    // Legacy & OMP patch headers (`*** Update/Add/Delete File: <path>` and `*** Move to: <path>` / `*** Move to File: <path>`)
-    for (const m of patchText.matchAll(/^\*{3}\s+(?:(?:Update|Add|Delete)\s+File|Move to(?:\s+File)?):\s*(.+)$/gm)) {
-      const p = m[1]?.trim()
-      if (p) pushPath(p)
-    }
-    // OMP 19.4.3 hashline file headers (`¶ <path>#hash`, `[<path>#hash]`) and move directives (`MV <dest>`)
-    for (const line of patchText.split(/\r?\n/)) {
-      const t = line.trim()
-      if (t.startsWith("\u00B6")) {
-        const p = cleanHashlinePathToken(t)
-        if (p) out.push(p)
-      } else if (t.startsWith("[") && t.endsWith("]") && t.length > 2 && !t.includes(" ")) {
-        const inner = cleanHashlinePathToken(t)
-        if (inner && (inner.includes("/") || inner.includes("."))) out.push(inner)
-      } else {
-        const mv = t.match(/^MV\s+(.+)$/)
-        if (mv) {
-          const p = cleanHashlinePathToken(mv[1])
+    if (SLOPPY_PATCH_START_PAT.test(patchText)) {
+      // Sloppy edit mode (`@@:open <path>` ... `@@:end`) — stop at `@@:end` and fail closed on bare/wildcard `@@:open`
+      for (const line of patchText.split(/\r?\n/)) {
+        if (/^@@:end[ \t]*$/.test(line)) break
+        if (line === "@@:open" || /^@@:open[ \t]*$/.test(line)) {
+          hasUnresolvedTarget = true
+          continue
+        }
+        if (/^@@:open[ \t]+/.test(line)) {
+          const parsed = parseSloppyPathToken(line.replace(/^@@:open[ \t]+/, ""))
+          if (parsed) pushPath(parsed)
+          else hasUnresolvedTarget = true
+        }
+      }
+    } else {
+      // Legacy & OMP patch headers (`*** Update/Add/Delete/Edit File: <path>` and `*** Move to: <path>` / `*** Move to File: <path>`)
+      // Match horizontal whitespace only after `:` so empty headers cannot capture the following line.
+      for (const m of patchText.matchAll(
+        /^\*{3}[ \t]+(?:(?:Update|Add|Delete|Edit)[ \t]+File|Move[ \t]+to(?:[ \t]+File)?):[ \t]*([^\r\n]*)$/gim,
+      )) {
+        const rawTarget = m[1]?.trim() ?? ""
+        if (!rawTarget) {
+          hasUnresolvedTarget = true
+          continue
+        }
+        if (/^\*{3}[ \t]+Edit[ \t]+File:/i.test(m[0])) {
+          const parsed = parseSloppyPathToken(rawTarget)
+          if (parsed) pushPath(parsed)
+          else hasUnresolvedTarget = true
+        } else {
+          pushPath(rawTarget)
+        }
+      }
+      // Hashline file headers (`¶ <path>#hash`, `[<path>#hash]`) and move directives (`MV <dest>`)
+      for (const line of patchText.split(/\r?\n/)) {
+        const t = line.trim()
+        if (t.startsWith("\u00B6")) {
+          const p = cleanHashlinePathToken(t)
           if (p) out.push(p)
+        } else if (t.startsWith("[") && t.endsWith("]") && t.length > 2 && !t.includes(" ")) {
+          const inner = cleanHashlinePathToken(t)
+          if (inner && (inner.includes("/") || inner.includes("."))) out.push(inner)
+        } else {
+          const mv = t.match(/^MV\s+(.+)$/)
+          if (mv) {
+            const p = cleanHashlinePathToken(mv[1])
+            if (p) out.push(p)
+          }
         }
       }
     }
   }
-  return [...new Set(out)]
+  return { paths: [...new Set(out)], hasUnresolvedTarget }
+}
+
+export function extractTargetPaths(input: Record<string, unknown>): string[] {
+  return extractEditTargets(input).paths
 }

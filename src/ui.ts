@@ -9,7 +9,7 @@ import {
   stripHeredocBodies,
   stringifyToolInput,
 } from "./shell.ts"
-import { extractTargetPaths } from "./paths.ts"
+import { extractTargetPaths, hasNonFileUriScheme } from "./paths.ts"
 import { EVAL_DIRECT_RISK_RULES, EVAL_MUTATES_PAT } from "./profiles.ts"
 import { checkSegmentProtectedMutation } from "./protected.ts"
 import { clipHeadTail, clipTailBiased, redactSecrets } from "./redact.ts"
@@ -117,6 +117,10 @@ export function buildPlainEnglishSummary(
     const paths = extractTargetPaths(input)
     if (paths.length > 0) {
       bullets.push(`Target file(s): ${paths.slice(0, 3).join(", ")}`)
+    }
+    if (toolName === "write" && typeof input.content === "string" && paths.some((p) => hasNonFileUriScheme(p))) {
+      const compact = redactSecrets(input.content).replace(/\s+/g, " ").trim()
+      bullets.push(`Payload: ${compact ? clipHeadTail(compact, 120) : "(empty)"}`)
     }
   } else if (toolName === "eval") {
     const code = stringifyToolInput(toolName, input, effectiveCwd)

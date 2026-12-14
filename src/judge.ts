@@ -260,6 +260,10 @@ async function evaluateProbabilisticDecision(
     }
   }
 
+  const pPct = Math.round(pAllow * 100)
+  const minPct = Math.round(policy.minAllowProbability * 100)
+  const pLabel = pPct >= minPct ? `${(Math.floor(pAllow * 1000) / 10).toFixed(1)}%` : `${pPct}%`
+
   return {
     result: {
       decision: "ask",
@@ -270,7 +274,7 @@ async function evaluateProbabilisticDecision(
       judgeModel: judgeLabel,
       error:
         ans.choice === "allow"
-          ? `low allow probability (${Math.round(pAllow * 100)}% < ${Math.round(policy.minAllowProbability * 100)}%)`
+          ? `low allow probability (${pLabel} < ${minPct}%)`
           : undefined,
     },
   }

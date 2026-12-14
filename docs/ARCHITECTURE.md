@@ -13,14 +13,21 @@ tool_call(event, ctx)
   │       └─► FAST-ALLOW (no model call)
   │
   ├─► 2. Tool-specific classification (src/rules.ts)
-  │       • lsp: read-only actions fast-allow; mutating actions (rename, codeAction, format, ...)
-  │         check protected paths then require one-time review (`forceAsk: true`).
-  │       • write / edit / ast_edit: extract canonical targets (raw keys, legacy patch headers,
-  │         `¶` / `[path]` hashline headers, `MV` destinations, `file://` URLs).
-  │         Unresolved non-file URI → one-time review; self-ext or protected path → HARD-LOCK;
-  │         edit deletion checked BEFORE outside-workspace write (outside delete has no grant
-  │         candidate and uses binary confirm if confirmation is needed); outside-workspace write
-  │         (when enabled by profile) → judged/grantable by directory.
+  │       • lsp: read-only actions (`hover`, `references`, `capabilities`, `code_actions` listing,
+  │         `apply: false` previews) fast-allow; protected or non-file URI targets (including
+  │         `rename_file` destinations) hard-lock; known in-workspace mutating actions (`rename`,
+  │         `rename_file`, `code_actions` with `apply: true`, `format`) scale monotonically across
+  │         profiles (`relaxed` fast-allow → `balanced` judged + per-action grant → `strict`
+  │         one-time binary review); outside-workspace, untargeted, or opaque `request` calls
+  │         never share reusable grants (`balanced`/`strict` force one-time review).
+  │       • write / edit / ast_edit: extract canonical targets (raw keys, `@@:open` sloppy
+  │         headers, `*** Edit/Update/Add/Delete File:` & `Move to:` patch headers, `¶` / `[path]`
+  │         hashline headers, `MV` destinations, `file://` URLs; fail closed on bare/wildcard
+  │         `@@:open all`). Protected paths always hard-lock first; recognized OMP virtual URIs on
+  │         `write` (`agent://` coordination/peer/control, `proc://` kill/mode/stdin) follow
+  │         profile rules while unrecognized or sensitive schemes (`cfg://`, `omp://`, `memory://`,
+  │         `security://`, `ssh://`, etc.) require one-time review; edit deletion checked BEFORE
+  │         outside-workspace write.
   │       • bash:
   │           (a) Local read-only fast-path (when no custom rule matches and cwd is not protected):
   │               simple single read-only command or verified read-only pipeline (`uniq` allowed only
@@ -53,9 +60,9 @@ tool_call(event, ctx)
   │       • Stage 1: user request, prior user messages, confirmed proposal (unqualified short
   │         confirmations only), recent agent actions, verified local `session_created_artifacts`,
   │         and redacted tool input. Excludes assistant reasoning.
-  │       • Stage 2 (runs ONLY when Stage 1 returns `allow` >= threshold AND current-turn
-  │         `agent_thinking` exists): veto-only coherence check. Can convert `allow` → `ask`,
-  │         never `ask` → `allow`.
+  │       • Stage 2 (runs ONLY when Stage 1 returns `allow` >= threshold AND substantive
+  │         current-turn `agent_thinking` exists — provider heading-only summary stubs are skipped):
+  │         veto-only coherence check. Can convert `allow` → `ask`, never `ask` → `allow`.
   │
   └─► 7. Interactive confirmation (src/ui.ts) — or `shadow` log/toast for non-protected calls
           • Protected, `forceAsk`, truncated, multi-rule, or non-representable compound calls

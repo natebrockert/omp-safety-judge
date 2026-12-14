@@ -1,6 +1,6 @@
 {
   "name": "omp-safety-judge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Intent-aware tool approval extension for Oh My Pi (OMP): fast deterministic guards + local/native judgment models + verified artifact ownership",
   "type": "module",
   "license": "MIT",

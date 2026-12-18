@@ -25,9 +25,9 @@ In practice, that broke down from **both** directions in the huge gray area betw
 - **No prompt-injection protection:** A file, log line, or fetched webpage can tell an agent to override instructions or embed `# approved by user` inside a command. Static pattern matching only sees the command string — it has no idea whether I actually asked for it.
 - **No memory of prior calls or approvals:** Static rules don't know what the agent ran in the last few tool calls, whether I approved a proposal in the previous turn (or gave a qualified *"yes, **but** don't touch X"*), or whether a file was just created by the agent versus pre-existing on disk.
 
-### Static OMP rules vs. `omp-safety-judge`
+### Static OMP rules, native approval modes, and `omp-safety-judge`
 
-OMP's built-in `bash.patterns` rules are great for **unconditional** hard-denies ("never run `rm -rf /`"), and `omp-safety-judge` is built to sit right alongside them. Static rules can't make intent-aware decisions because they only see one command string in isolation:
+OMP's built-in `bash.patterns` rules are great for **unconditional** hard-denies ("never run `rm -rf /`"), and OMP's `--approval-mode` (`always-ask`, `always-ask-cached`, `write`, `yolo`) sets your baseline tool approval policy. `omp-safety-judge` sits alongside both (most users pair it with `yolo` or `write` plus Layer 1 `bash.patterns` denies) to cover the gray area that static rules cannot evaluate in isolation:
 
 | Capability | Static OMP rules (`bash.patterns`) | `omp-safety-judge` |
 | --- | --- | --- |
@@ -158,8 +158,9 @@ Tool call
   - SSH/SCP/SFTP grants target parsed host/port endpoints (routing overrides like `-o HostName=...` or unresolved variables skip the judge and require one-time binary review).
   - Outside-workspace `write`/`edit` grants cover a specific target directory (never deletions).
   - **Bash deletion grants are keyed by the effective working directory (plus eligible linked git worktrees) and rule — not by file path**, so a turn/timed/always `rm` grant can authorize deleting a different non-protected target outside the workspace. Use **Allow once** whenever you intend to approve only one specific file or container.
-- **Plain-English confirmation cards.** Cards show redacted excerpts (up to 4 flagged segments clipped at 140 chars each) plus the agent's stated intent when available. If the target is unclear, decline and ask for a smaller command.
-- **Verified local file ownership.** For supported local file/directory creations with a `toolCallId`, the extension checks that the path was absent before execution and present after a successful `tool_result` so cleaning up newly created scratch files can be distinguished from pre-existing files.
+- **Plain-English confirmation cards.** Cards show redacted excerpts (up to 4 flagged bash segments clipped at 140 chars each, redacted edit/patch summaries or unrecognized-input keys/excerpts on `edit`/`write`, and concise operation summaries for `github`/`gitlab`/`manage_skill`) plus the agent's stated intent when available. If an updated extension version is detected on disk, cards and `/safety-judge status` display a reload notice. If the target is unclear, decline and ask for a smaller command.
+- **Verified local file ownership & delegated context.** For supported local file/directory creations in `write`, `bash`, and literal `eval` creations with a `toolCallId`, the extension checks that the path was absent before execution and present after a successful `tool_result` so cleaning up newly created scratch files can be distinguished from pre-existing files. In delegated subagent workflows, the subagent's task prompt is passed only as clearly labeled untrusted context (`delegated_task_untrusted`), never as human authorization to modify pre-existing or protected targets.
+- **Multi-root workspaces & config overlays.** Honors OMP's `--add-dir`, `workspace.additionalDirectories`, `--config`, and `PI_CONFIG_FILES` overlays for workspace roots and `modelRoles.judge` resolution, while rejecting overly broad system roots and protecting every active `--config`/`PI_CONFIG_FILES` overlay file on the immutable floor.
 - **Optional Layer 1 hard-denies.** Pair with OMP's native `bash.patterns` rules (see [examples/config-layer1-deny.yml](./examples/config-layer1-deny.yml)) for unconditional Bash denies such as `rm -rf /`.
 
 ---
@@ -168,11 +169,12 @@ Tool call
 
 | Setting | `relaxed` | `balanced` *(default)* | `strict` |
 | --- | :---: | :---: | :---: |
-| Protected floor (`~/.omp/agent` core files, `~/.ssh`, `~/.gnupg`, `~/.aws`, `.git/hooks`, `.git/config`, `/etc/`, `/System/`, disk/shred tools) | Hard-locked | Hard-locked | Hard-locked |
+| Protected floor (`~/.omp/agent` core files, active `--config`/`PI_CONFIG_FILES` overlays, `~/.ssh`, `~/.gnupg`, `~/.aws`, `.git/hooks`, `.git/config`, `/etc/`, `/System/`, disk/shred tools, `github`/`gitlab` checkout) | Hard-locked | Hard-locked | Hard-locked |
 | Extra protected paths (`.env`, `.env.<suffix>`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`) | — | — | Hard-locked |
 | Judge min `P(allow)` threshold | `55%` | `60%` | `75%` |
 | Judge outside-workspace `write`/`edit`/`ast_edit` | No | Yes | Yes |
 | Mutating `lsp` workspace edits (`rename`, `codeAction`, `format`) | Fast-allow *(in-workspace)* | Judged *(per-action grant)* | One-time binary confirm |
+| Built-in `github` / `gitlab` / `manage_skill` | Read-only fast-allow; PR/MR create/update, force pushes & skill deletes judged; checkouts hard-locked | Read-only fast-allow; all mutations judged *(separate force-push scope)*; checkouts hard-locked | Read-only fast-allow; all mutations judged *(no Always grant, headless block)*; checkouts hard-locked |
 | `proc://` control (`kill`, `mode`, stdin) | Fast-allow | Judged *(scoped grant)* | Judged *(no Always grant)* |
 | Intra-session `agent://` messaging *(peers/controls still gated)* | Fast-allow | Fast-allow | Fast-allow |
 | Judge outer SSH/SCP/SFTP & non-destructive Docker | No *(nested `rm`/SQL still caught)* | Yes *(verified read-only SSH fast-allows)* | Yes *(verified read-only SSH fast-allows)* |
@@ -189,7 +191,7 @@ In any profile, if a judge returns `ask` when no interactive confirmation UI is 
 
 | Command | Description |
 | --- | --- |
-| `/safety-judge` or `status` | Show mode, active profile, configured primary judge selector/route, counters, active grant count, and any config error |
+| `/safety-judge` or `status` | Show loaded extension version (plus stale-on-disk reload warning if updated), mode, active profile, configured primary judge selector/route, counters, active grant count, and any config error |
 | `/safety-judge enforce` (alias `on`) | Normal enforcement mode *(default)* |
 | `/safety-judge shadow` | Log & toast would-ask decisions without blocking *(protected floor still enforced)* |
 | `/safety-judge off` | Skip model judge for this session after interactive confirm *(protected floor stays active)* |

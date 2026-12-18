@@ -8,13 +8,20 @@ import {
   splitShellStatements,
   stripHeredocBodies,
   stringifyToolInput,
+  summarizeEditPayload,
 } from "./shell.ts"
 import { extractTargetPaths, hasNonFileUriScheme } from "./paths.ts"
 import { EVAL_DIRECT_RISK_RULES, EVAL_MUTATES_PAT } from "./profiles.ts"
 import { checkSegmentProtectedMutation } from "./protected.ts"
 import { clipHeadTail, clipTailBiased, redactSecrets } from "./redact.ts"
 import { matchAllBashRules } from "./rules.ts"
-import type { GrantCandidate, InteractiveDecision, ResolvedPolicy, RiskAssessment } from "./types.ts"
+import {
+  getStaleExtensionNotice,
+  type GrantCandidate,
+  type InteractiveDecision,
+  type ResolvedPolicy,
+  type RiskAssessment,
+} from "./types.ts"
 
 let confirmQueue: Promise<unknown> = Promise.resolve()
 
@@ -121,7 +128,21 @@ export function buildPlainEnglishSummary(
     if (toolName === "write" && typeof input.content === "string" && paths.some((p) => hasNonFileUriScheme(p))) {
       const compact = redactSecrets(input.content).replace(/\s+/g, " ").trim()
       bullets.push(`Payload: ${compact ? clipHeadTail(compact, 120) : "(empty)"}`)
+    } else if (toolName === "edit" || toolName === "ast_edit" || paths.length === 0) {
+      const summary = summarizeEditPayload(toolName, input, paths)
+      if (summary) {
+        bullets.push(`${paths.length === 0 ? "Unrecognized input" : "Edit summary"}: ${clipHeadTail(summary, 180)}`)
+      }
     }
+  } else if (toolName === "github" || toolName === "gitlab") {
+    const op = typeof input.op === "string" ? input.op.trim() : "unknown"
+    const repo = typeof input.repo === "string" && input.repo.trim() ? ` repo=${redactSecrets(input.repo.trim())}` : ""
+    const flags = [input.force === true ? "force" : "", input.forceWithLease === true ? "forceWithLease" : ""].filter(Boolean).join(",")
+    bullets.push(`Operation: ${toolName} ${op}${flags ? ` (${flags})` : ""}${repo}`)
+  } else if (toolName === "manage_skill") {
+    const action = typeof input.action === "string" ? input.action.trim() : "unknown"
+    const name = typeof input.name === "string" ? input.name.trim() : "(unnamed)"
+    bullets.push(`Managed skill: ${action} "${redactSecrets(name)}"`)
   } else if (toolName === "eval") {
     const code = stringifyToolInput(toolName, input, effectiveCwd)
     const lines = code.split(/\r?\n/).filter((l) => EVAL_DIRECT_RISK_RULES.some((r) => r.pattern.test(l)) || EVAL_MUTATES_PAT.test(l))
@@ -154,6 +175,8 @@ export async function promptInteractiveApproval(
 ): Promise<InteractiveDecision> {
   const plainSummary = buildPlainEnglishSummary(toolName, input, check, effectiveCwd, agentThinking)
   const summaryBlock = plainSummary ? `\nWhat it does:\n${plainSummary}\n` : "\n"
+  const staleNotice = getStaleExtensionNotice()
+  const staleLine = staleNotice ? `\nExtension notice: ${staleNotice}` : ""
 
   // Protected paths, truncated payloads, or multi-rule compound commands ALWAYS use strict binary confirm
   if (grantTargets.length === 0 || check.protected || policy.forceManualAllRisky || typeof ctx.ui?.select !== "function") {
@@ -173,7 +196,7 @@ export async function promptInteractiveApproval(
     try {
       const ok = await ctx.ui?.confirm?.(
         `Confirm ${toolName}: ${safeLabel}?`,
-        `${sourcePrefix}: ${safeReason}\nGrant scope: one-time only (${whyBinary})${summaryBlock}CWD: ${effectiveCwd}\nYour request: ${clipHeadTail(userRequest, 140)}${truncNote}\n\n${preview}`,
+        `${sourcePrefix}: ${safeReason}\nGrant scope: one-time only (${whyBinary})${summaryBlock}CWD: ${effectiveCwd}\nYour request: ${clipHeadTail(userRequest, 140)}${truncNote}${staleLine}\n\n${preview}`,
       )
       return ok ? { approved: true } : { approved: false }
     } catch {
@@ -198,7 +221,9 @@ export async function promptInteractiveApproval(
     `Confirm ${toolName}: ${redactSecrets(check.label ?? toolName)} (${redactSecrets(reasonSummary)})` +
     (plainSummary ? `\n${plainSummary}` : "") +
     `\n${clipHeadTail(preview, 320)}`
-  const helpText = `Profile: ${policy.profileName} · CWD: ${effectiveCwd} · Request: ${clipHeadTail(userRequest, 100)}`
+  const helpText =
+    `Profile: ${policy.profileName} · CWD: ${effectiveCwd} · Request: ${clipHeadTail(userRequest, 100)}` +
+    (staleNotice ? ` · Update: ${staleNotice}` : "")
 
   try {
     const choice = await ctx.ui.select(title, options, {

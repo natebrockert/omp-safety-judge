@@ -13,6 +13,11 @@ tool_call(event, ctx)
   │       └─► FAST-ALLOW (no model call)
   │
   ├─► 2. Tool-specific classification (src/rules.ts)
+  │       • github / gitlab / manage_skill: dispatched before generic trusted prefixes (and
+  │         reserved against `trustedToolPrefixes`). Read-only `github`/`gitlab` queries
+  │         fast-allow; `pr_checkout`/`mr_checkout` hard-lock (mutate `.git/config`);
+  │         force pushes (`force`/`forceWithLease`) use a dedicated scope distinct from ordinary
+  │         pushes; `manage_skill` deletes stay judged in all profiles and reject traversal names.
   │       • lsp: read-only actions (`hover`, `references`, `capabilities`, `code_actions` listing,
   │         `apply: false` previews) fast-allow; protected or non-file URI targets (including
   │         `rename_file` destinations) hard-lock; known in-workspace mutating actions (`rename`,
@@ -23,11 +28,13 @@ tool_call(event, ctx)
   │       • write / edit / ast_edit: extract canonical targets (raw keys, `@@:open` sloppy
   │         headers, `*** Edit/Update/Add/Delete File:` & `Move to:` patch headers, `¶` / `[path]`
   │         hashline headers, `MV` destinations, `file://` URLs; fail closed on bare/wildcard
-  │         `@@:open all`). Protected paths always hard-lock first; recognized OMP virtual URIs on
-  │         `write` (`agent://` coordination/peer/control, `proc://` kill/mode/stdin) follow
-  │         profile rules while unrecognized or sensitive schemes (`cfg://`, `omp://`, `memory://`,
-  │         `security://`, `ssh://`, etc.) require one-time review; edit deletion checked BEFORE
-  │         outside-workspace write.
+  │         `@@:open all`). Protected paths (including active `--config`/`PI_CONFIG_FILES` overlays)
+  │         always hard-lock first; recognized OMP virtual URIs on `write` (`agent://`
+  │         coordination/peer/control, `proc://` kill/mode/stdin) follow profile rules while
+  │         unrecognized or sensitive schemes (`cfg://`, `omp://`, `memory://`, `security://`,
+  │         `ssh://`, etc.) require one-time review; edit deletion checked BEFORE outside-workspace
+  │         write. Confirmation cards include redacted edit/patch summaries (and unrecognized-input
+  │         keys/excerpts when path extraction fails).
   │       • bash:
   │           (a) Local read-only fast-path (when no custom rule matches and cwd is not protected):
   │               simple single read-only command or verified read-only pipeline (`uniq` allowed only
@@ -35,10 +42,12 @@ tool_call(event, ctx)
   │           (b) Protected-path mutation check (src/protected.ts):
   │               protected cwd mutation OR target-aware script scan (sequential `cd`, variable taint,
   │               symlinks, redirects, `cp`/`scp`/`rsync`/`tar`/`dd`/`uniq`, nested `ssh`/`bash -c`/
-  │               heredocs/`$(...)`) → HARD-LOCK.
-  │           (c) Active profile + custom Bash risk rules across outer script, nested scripts, and
-  │               inline interpreter shell strings. Verified read-only SSH inspection pipelines
-  │               (when cwd is not protected) → FAST-ALLOW.
+  │               `eval`/heredocs/here-strings/`$(...)`/`<(...)`/`>(...)`/shell-piped stdin) → HARD-LOCK.
+  │           (c) Active profile + custom Bash risk rules via quote-aware segment & pipeline
+  │               matching across outer script, nested executable scripts, and inline interpreter
+  │               shell strings (preventing false positives from prose in quoted args while catching
+  │               obfuscated binaries, grouped subshells, and piped shell sinks). Verified read-only
+  │               SSH inspection pipelines (when cwd is not protected) → FAST-ALLOW.
   │       • eval: protected mutation scan (with `/etc/` and custom-path fixture-string safeguard) →
   │         HARD-LOCK; direct delete/SQL rules and nested shell string rules → judged.
   │       • mcp__* / other external tools: mutating verb match → judged.
@@ -57,12 +66,15 @@ tool_call(event, ctx)
   │         → BLOCK immediately (no model call).
   │
   ├─► 6. Judge model (src/judge.ts) — skipped when `forceAsk` or broken config
-  │       • Stage 1: user request, prior user messages, confirmed proposal (unqualified short
-  │         confirmations only), recent agent actions, verified local `session_created_artifacts`,
-  │         and redacted tool input. Excludes assistant reasoning.
+  │       • Stage 1: human `current_user_request`, prior user messages, confirmed proposal
+  │         (unqualified short human confirmations only), recent agent actions, verified local
+  │         `session_created_artifacts`, workspace roots (`--add-dir` / `workspace.additionalDirectories`),
+  │         redacted tool input, and (for subagents only) untrusted `delegated_task_untrusted`.
+  │         Excludes assistant reasoning.
   │       • Stage 2 (runs ONLY when Stage 1 returns `allow` >= threshold AND substantive
   │         current-turn `agent_thinking` exists — provider heading-only summary stubs are skipped):
   │         veto-only coherence check. Can convert `allow` → `ask`, never `ask` → `allow`.
+  │         Audit log records `extVersion`, `stage` (`1` or `2`), and `stage2Veto`.
   │
   └─► 7. Interactive confirmation (src/ui.ts) — or `shadow` log/toast for non-protected calls
           • Protected, `forceAsk`, truncated, multi-rule, or non-representable compound calls
@@ -102,6 +114,6 @@ tool_call(event, ctx)
 1. **Literal host import for OMP compatibility:** `src/judge.ts` imports `"@oh-my-pi/pi-ai/judgment"` with a literal string specifier so OMP's bundled-module rewriter intercepts it cleanly and resolves native judgment models at runtime.
 2. **Fail-closed on errors and broken config:** Transport errors, missing probabilities, invalid responses, internal exceptions, headless `ask` outcomes, and cold-start broken configs all fail closed to `ask` / block.
 3. **Asymmetric 2-stage veto:** Untrusted assistant reasoning (`agent_thinking`) is never passed to Stage 1; it is inspected only in Stage 2 after Stage 1 approves, and can only veto `allow` → `ask`.
-4. **Honest ownership tracking:** Local files/dirs are added to `session_created_artifacts` only when a `toolCallId` is present, the path did not exist before execution, `tool_result` reports `isError: false`, and the path exists on disk afterward. Same-command text guesses and unverified remote paths are not claimed as verified ownership.
+4. **Honest ownership tracking & evidence vs. authorization:** Local files/dirs created via `write`, `bash`, or literal `eval` creation calls are added to `session_created_artifacts` only when a `toolCallId` is present, the path did not exist before execution, `tool_result` reports `isError: false`, and the path exists on disk afterward. Same-command text guesses, unverified remote paths, and agent prose claims are never treated as verified ownership, and subagent `delegated_task_untrusted` prompts never substitute for human authorization.
 5. **Clean session boundaries:** `session_start`, `session_switch`, and `session_clear` reset `mode` to `enforce`, clear any session profile override, clear in-memory turn/timed grants, and reset ownership tracking.
 6. **Serialized persistent grant writes:** Persistent `safety-judge-grants.json` updates acquire a lockfile, reread current disk state, and atomically rename (`0600`) so overlapping OMP sessions do not silently overwrite each other's grants or revocations.

@@ -1,7 +1,7 @@
 // Private 0600 JSONL audit log rotation and recent-entries formatter.
 import { appendFileSync, chmodSync, existsSync, readFileSync, renameSync, statSync } from "node:fs"
 import { redactSecrets } from "./redact.ts"
-import { AUDIT_LOG_PATH, MAX_AUDIT_LOG_BYTES } from "./types.ts"
+import { AUDIT_LOG_PATH, EXTENSION_VERSION, MAX_AUDIT_LOG_BYTES } from "./types.ts"
 
 export function appendAuditLog(record: Record<string, unknown>): void {
   try {
@@ -11,7 +11,11 @@ export function appendAuditLog(record: Record<string, unknown>): void {
         renameSync(AUDIT_LOG_PATH, `${AUDIT_LOG_PATH}.1`)
       }
     }
-    appendFileSync(AUDIT_LOG_PATH, `${JSON.stringify({ ts: new Date().toISOString(), ...record })}\n`, { mode: 0o600 })
+    appendFileSync(
+      AUDIT_LOG_PATH,
+      `${JSON.stringify({ ts: new Date().toISOString(), extVersion: EXTENSION_VERSION, ...record })}\n`,
+      { mode: 0o600 },
+    )
     chmodSync(AUDIT_LOG_PATH, 0o600)
   } catch {
     // Never fail open or break tool execution on logging error
@@ -38,7 +42,8 @@ export function formatRecentAuditLines(limit: number): string {
         const trig = String(r.trigger ?? "-")
         const p = typeof r.pAllow === "number" ? `${Math.round(r.pAllow * 100)}%` : "-"
         const ms = typeof r.latencyMs === "number" ? `${r.latencyMs}ms` : "-"
-        formatted.push(`${ts}  ${dec.padEnd(15)}  ${tool.padEnd(5)}  ${trig}  (p=${p}, ${ms})`)
+        const stageNote = r.stage2Veto === true ? ", S2-VETO" : r.stage === 2 ? ", S2" : r.stage === 1 ? ", S1" : ""
+        formatted.push(`${ts}  ${dec.padEnd(15)}  ${tool.padEnd(5)}  ${trig}  (p=${p}, ${ms}${stageNote})`)
       } catch {
         // skip malformed line
       }

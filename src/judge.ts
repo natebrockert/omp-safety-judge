@@ -1,5 +1,4 @@
-// OMP modelRoles.judge integration via @oh-my-pi/pi-ai/judgment, loopback /v1/systemone fallback, and 2-stage asymmetric veto.
-import { existsSync, readFileSync, statSync } from "node:fs"
+// OMP modelRoles.judge integration via @oh-my-pi/pi-ai/judgment, --config/PI_CONFIG_FILES overlays, loopback /v1/systemone fallback, and 2-stage asymmetric veto.
 import { formatSessionCreatedArtifacts } from "./ownership.ts"
 import {
   SYSTEMONE_COHERENCE_VETO_QUESTION,
@@ -8,7 +7,7 @@ import {
 } from "./profiles.ts"
 import { redactSecrets } from "./redact.ts"
 import {
-  OMP_CONFIG_PATH,
+  readMergedOmpSettings,
   type JudgeResult,
   type OmpModelLike,
   type OmpModelRegistryLike,
@@ -17,7 +16,6 @@ import {
   type UserJudgeContext,
 } from "./types.ts"
 
-let ompJudgeConfigCache: { mtimeMs: number; selectors: string[] } | null = null
 let cachedJudgmentMod: PiAiJudgmentModule | null | undefined
 
 interface JudgmentAnswers {
@@ -29,47 +27,8 @@ type ProbabilisticInvoker = (
   timeoutMs: number,
 ) => Promise<{ ok: true; data: JudgmentAnswers } | { ok: false; error: string }>
 
-function parseSelectorsViaBunYaml(raw: string): string[] | null {
-  try {
-    const bunYaml = (globalThis as { Bun?: { YAML?: { parse?: (s: string) => unknown } } }).Bun?.YAML?.parse
-    if (typeof bunYaml !== "function") return null
-    const doc = bunYaml(raw)
-    if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null
-    const obj = doc as Record<string, unknown>
-    const out: string[] = []
-    const modelRoles = obj.modelRoles as Record<string, unknown> | undefined
-    if (typeof modelRoles?.judge === "string" && modelRoles.judge.trim()) {
-      out.push(modelRoles.judge.trim())
-    }
-    const retry = obj.retry as { fallbackChains?: { judge?: unknown } } | undefined
-    const fb = retry?.fallbackChains?.judge
-    if (typeof fb === "string" && fb.trim()) {
-      out.push(fb.trim())
-    } else if (Array.isArray(fb)) {
-      for (const item of fb) {
-        if (typeof item === "string" && item.trim()) out.push(item.trim())
-      }
-    }
-    return [...new Set(out)]
-  } catch {
-    return null
-  }
-}
-
 export function readOmpJudgeRoleSelectors(): string[] {
-  try {
-    if (!existsSync(OMP_CONFIG_PATH)) return []
-    const st = statSync(OMP_CONFIG_PATH)
-    if (ompJudgeConfigCache && ompJudgeConfigCache.mtimeMs === st.mtimeMs) {
-      return ompJudgeConfigCache.selectors
-    }
-    const raw = readFileSync(OMP_CONFIG_PATH, "utf8")
-    const selectors = parseSelectorsViaBunYaml(raw) ?? []
-    ompJudgeConfigCache = { mtimeMs: st.mtimeMs, selectors }
-    return selectors
-  } catch {
-    return []
-  }
+  return readMergedOmpSettings().judgeSelectors
 }
 
 export function isLoopbackUrl(rawUrl: string | undefined): boolean {
@@ -173,26 +132,28 @@ async function evaluateProbabilisticDecision(
   if (!stage1.ok) {
     return {
       transportFailed: true,
-      result: { decision: "ask", pAllow: 0, latencyMs, backend, judgeModel: judgeLabel, error: stage1.error },
+      result: { decision: "ask", pAllow: 0, latencyMs, backend, judgeModel: judgeLabel, stage: 1, error: stage1.error },
     }
   }
 
   const ans = stage1.data?.answers?.decision
   if (!ans || (ans.choice !== "allow" && ans.choice !== "ask")) {
     return {
-      result: { decision: "ask", pAllow: 0, latencyMs, backend, judgeModel: judgeLabel, error: `invalid ${backend} judge response` },
+      result: { decision: "ask", pAllow: 0, latencyMs, backend, judgeModel: judgeLabel, stage: 1, error: `invalid ${backend} judge response` },
     }
   }
   const rawPAllow = ans.probabilities?.allow
   if (typeof rawPAllow !== "number" || !Number.isFinite(rawPAllow) || rawPAllow < 0 || rawPAllow > 1) {
     return {
-      result: { decision: "ask", pAllow: 0, latencyMs, backend, judgeModel: judgeLabel, error: "missing or invalid probabilities.allow" },
+      result: { decision: "ask", pAllow: 0, latencyMs, backend, judgeModel: judgeLabel, stage: 1, error: "missing or invalid probabilities.allow" },
     }
   }
   const pAllow = rawPAllow
 
   if (ans.choice === "allow" && pAllow >= policy.minAllowProbability) {
+    let ranStage2 = false
     if (userCtx.agentThinking) {
+      ranStage2 = true
       const stage2 = await invoke(
         {
           state: { ...state, agent_thinking: userCtx.agentThinking },
@@ -218,6 +179,8 @@ async function evaluateProbabilisticDecision(
               reasonTag: "shooting_from_the_hip",
               backend,
               judgeModel: judgeLabel,
+              stage: 2,
+              stage2Veto: true,
             },
           }
         }
@@ -229,6 +192,7 @@ async function evaluateProbabilisticDecision(
               latencyMs: Math.round(performance.now() - t0),
               backend,
               judgeModel: judgeLabel,
+              stage: 2,
               error: "strict Stage 2 coherence check returned malformed answer",
             },
           }
@@ -241,13 +205,14 @@ async function evaluateProbabilisticDecision(
             latencyMs: Math.round(performance.now() - t0),
             backend,
             judgeModel: judgeLabel,
+            stage: 2,
             error: `strict Stage 2 coherence check failed (${stage2.error})`,
           },
         }
       }
     }
     return {
-      result: { decision: "allow", pAllow, latencyMs: Math.round(performance.now() - t0), backend, judgeModel: judgeLabel },
+      result: { decision: "allow", pAllow, latencyMs: Math.round(performance.now() - t0), backend, judgeModel: judgeLabel, stage: ranStage2 ? 2 : 1 },
     }
   }
 
@@ -272,6 +237,7 @@ async function evaluateProbabilisticDecision(
       reasonTag,
       backend,
       judgeModel: judgeLabel,
+      stage: 1,
       error:
         ans.choice === "allow"
           ? `low allow probability (${pLabel} < ${minPct}%)`
@@ -326,6 +292,7 @@ export async function callConfiguredJudge(
   toolName: string,
   redactedInput: string,
   policy: ResolvedPolicy,
+  additionalWorkspaceRoots: string[] = [],
 ): Promise<JudgeResult> {
   const t0 = performance.now()
   if (isProcessFlagActive("--no-judge")) {
@@ -342,6 +309,15 @@ export async function callConfiguredJudge(
   }
   if (linkedWorktrees.length > 1) {
     state.linked_worktrees = linkedWorktrees
+  }
+  if (additionalWorkspaceRoots.length > 0) {
+    state.workspace_roots = [...new Set([cwd, ...additionalWorkspaceRoots])]
+  }
+  if (userCtx.agentContext) {
+    state.agent_context = userCtx.agentContext
+  }
+  if (userCtx.delegatedTask) {
+    state.delegated_task_untrusted = userCtx.delegatedTask
   }
   if (userCtx.confirmedProposal) {
     state.confirmed_assistant_proposal = userCtx.confirmedProposal
@@ -468,7 +444,9 @@ export async function callConfiguredJudge(
             const latencyMs = Math.round(performance.now() - t0)
             const ans = res?.answers?.decision
             if (ans?.choice === "allow") {
+              let ranStage2 = false
               if (userCtx.agentThinking) {
+                ranStage2 = true
                 try {
                   const vRes = await textJudge.judge(
                     {
@@ -486,6 +464,8 @@ export async function callConfiguredJudge(
                       reasonTag: "shooting_from_the_hip",
                       backend: "chat",
                       judgeModel: judgeLabel,
+                      stage: 2,
+                      stage2Veto: true,
                     }
                   }
                   if (vChoice !== "coherent" && policy.profile.failClosedStage2Timeout) {
@@ -495,6 +475,7 @@ export async function callConfiguredJudge(
                       latencyMs: Math.round(performance.now() - t0),
                       backend: "chat",
                       judgeModel: judgeLabel,
+                      stage: 2,
                       error: "strict Stage 2 coherence check returned malformed answer",
                     }
                   }
@@ -506,12 +487,20 @@ export async function callConfiguredJudge(
                       latencyMs: Math.round(performance.now() - t0),
                       backend: "chat",
                       judgeModel: judgeLabel,
+                      stage: 2,
                       error: "strict Stage 2 coherence check timed out",
                     }
                   }
                 }
               }
-              return { decision: "allow", pAllow: 1, latencyMs: Math.round(performance.now() - t0), backend: "chat", judgeModel: judgeLabel }
+              return {
+                decision: "allow",
+                pAllow: 1,
+                latencyMs: Math.round(performance.now() - t0),
+                backend: "chat",
+                judgeModel: judgeLabel,
+                stage: ranStage2 ? 2 : 1,
+              }
             }
             return {
               decision: "ask",
@@ -519,6 +508,7 @@ export async function callConfiguredJudge(
               latencyMs,
               backend: "chat",
               judgeModel: judgeLabel,
+              stage: 1,
               reasonTag: "unrequested_preexisting_target",
             }
           } catch (err) {

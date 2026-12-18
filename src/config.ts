@@ -7,6 +7,7 @@ import { appendAuditLog } from "./audit.ts"
 import {
   expandHome,
   getLinkedWorktreeRoots,
+  isBroadSystemRoot,
   isImmutableProtectedPath,
   isWithinRoot,
   resolveLexical,
@@ -20,6 +21,8 @@ import {
   MAX_CUSTOM_REGEX_CHARS,
   MAX_CUSTOM_RULES,
   MAX_POLICY_NOTES_CHARS,
+  getCliAddDirs,
+  readMergedOmpSettings,
   type CompiledExtraProtected,
   type ProfileName,
   type ResolvedPolicy,
@@ -41,7 +44,19 @@ export function clearPolicyCache(): void {
   policyCache = null
 }
 
-export const FORBIDDEN_TRUSTED_TOOL_PREFIXES = new Set(["bash", "write", "edit", "ast_edit", "eval", "python", "node", "sh"])
+export const FORBIDDEN_TRUSTED_TOOL_PREFIXES = new Set([
+  "bash",
+  "write",
+  "edit",
+  "ast_edit",
+  "eval",
+  "python",
+  "node",
+  "sh",
+  "github",
+  "gitlab",
+  "manage_skill",
+])
 export const FORBIDDEN_READONLY_BINS = new Set([
   "sh",
   "bash",
@@ -278,7 +293,6 @@ export function validateAndCompileUserConfig(rawObj: unknown): { policy?: Resolv
     if (!Array.isArray(obj.extraSafeTempRoots) || obj.extraSafeTempRoots.length > 16) {
       errors.push("extraSafeTempRoots must be an array of at most 16 path strings")
     } else {
-      const realHome = resolveRealTarget(homedir(), homedir())
       for (const item of obj.extraSafeTempRoots) {
         if (typeof item !== "string" || !item.trim()) {
           errors.push("extraSafeTempRoots entries must be non-empty strings")
@@ -290,15 +304,7 @@ export function validateAndCompileUserConfig(rawObj: unknown): { policy?: Resolv
           continue
         }
         const real = resolveRealTarget(expanded, homedir())
-        if (
-          real === "/" ||
-          real === "/Users" ||
-          real === "/home" ||
-          real === "/var" ||
-          real === "/private" ||
-          real === realHome ||
-          isImmutableProtectedPath(real, homedir())
-        ) {
+        if (isBroadSystemRoot(real, homedir()) || isImmutableProtectedPath(real, homedir())) {
           errors.push(`extraSafeTempRoots("${item}") is too broad or protected`)
           continue
         }
@@ -592,12 +598,56 @@ export function formatPolicyDiff(cur: ResolvedPolicy, next: ResolvedPolicy): str
   return lines.length > 0 ? lines.join("\n") : "(no effective policy changes)"
 }
 
-export function isInsideWorkspaceOrTemp(targetPath: string, cwd: string, policy = getActivePolicy()): boolean {
+export function extractLiveAdditionalDirs(
+  sessionManager?: { getHeader?: () => { additionalDirectories?: unknown } | null },
+): string[] | undefined {
+  if (typeof sessionManager?.getHeader !== "function") return undefined
+  try {
+    const header = sessionManager.getHeader()
+    if (!header || typeof header !== "object") return undefined
+    if (!Array.isArray(header.additionalDirectories)) return []
+    return header.additionalDirectories.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+  } catch {
+    return undefined
+  }
+}
+
+export function getAdditionalWorkspaceRoots(
+  cwd: string,
+  policy = getActivePolicy(),
+  liveSessionDirs?: readonly string[],
+): string[] {
+  const candidates =
+    liveSessionDirs !== undefined
+      ? [...liveSessionDirs]
+      : [...getCliAddDirs(), ...readMergedOmpSettings().additionalDirectories]
+  if (candidates.length === 0) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const dir of candidates) {
+    const real = resolveRealTarget(dir, cwd)
+    if (seen.has(real)) continue
+    if (isBroadSystemRoot(real, cwd) || isProtectedPath(real, cwd, policy)) continue
+    seen.add(real)
+    out.push(real)
+  }
+  return out
+}
+
+export function isInsideWorkspaceOrTemp(
+  targetPath: string,
+  cwd: string,
+  policy = getActivePolicy(),
+  liveSessionDirs?: readonly string[],
+): boolean {
   for (const tempRoot of BASE_SAFE_TEMP_ROOTS) {
     if (isWithinRoot(targetPath, cwd, tempRoot)) return true
   }
   for (const extraRoot of policy.extraSafeTempRoots) {
     if (isWithinRoot(targetPath, cwd, extraRoot)) return true
+  }
+  for (const addedRoot of getAdditionalWorkspaceRoots(cwd, policy, liveSessionDirs)) {
+    if (isWithinRoot(targetPath, cwd, addedRoot)) return true
   }
   const roots = getLinkedWorktreeRoots(cwd, false)
   for (const root of roots) {

@@ -13,6 +13,7 @@ import {
   OMP_CONFIG_PATH,
   SELF_EXT_ROOTS,
   WORKTREE_CACHE_TTL_MS,
+  getOmpConfigOverlayPaths,
 } from "./types.ts"
 
 const worktreeCache = new Map<string, { paths: string[]; fetchedAt: number; expiresAt: number }>()
@@ -112,12 +113,22 @@ export function matchesSelfExt(targetPath: string, cwd: string): boolean {
   return false
 }
 
+export function isBroadSystemRoot(targetPath: string, cwd: string): boolean {
+  const real = resolveRealTarget(targetPath, cwd)
+  const rawBroad = ["/", "/Users", "/home", "/var", "/private", "/private/var", "/etc", "/private/etc", "/System", homedir()]
+  for (const root of rawBroad) {
+    if (real === root || real === resolveRealTarget(root, cwd)) return true
+  }
+  return false
+}
+
 export function isImmutableProtectedPath(targetPath: string, cwd: string): boolean {
   const lex = resolveLexical(targetPath, cwd)
   const real = resolveRealTarget(targetPath, cwd)
   if (matchesSelfExt(targetPath, cwd)) return true
 
   // Derive the full advertised agent-dir immutable floor from resolved AGENT_DIR (supports PI_CODING_AGENT_DIR / PI_CONFIG_DIR / OMP_PROFILE)
+  // plus any active `--config` / `PI_CONFIG_FILES` overlays so a workspace-resident overlay cannot be silently edited to hijack judge/workspace policy.
   const agentFiles = [
     CONFIG_PATH,
     GRANTS_PATH,
@@ -128,6 +139,7 @@ export function isImmutableProtectedPath(targetPath: string, cwd: string): boole
     join(AGENT_DIR, "models.yaml"),
     join(AGENT_DIR, "auth.json"),
     join(AGENT_DIR, ".env"),
+    ...getOmpConfigOverlayPaths(),
   ]
   for (const p of agentFiles) {
     const r = resolveRealTarget(p, cwd)

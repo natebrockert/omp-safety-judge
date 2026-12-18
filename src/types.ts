@@ -1,7 +1,7 @@
-// Shared types, constants, OMP agent-dir resolution, and self-extension root detection.
-import { realpathSync } from "node:fs"
+// Shared types, constants, OMP agent-dir/overlay resolution, version reporting, and self-extension root detection.
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { basename, dirname, isAbsolute, join, resolve } from "node:path"
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 
@@ -13,6 +13,8 @@ export const MAX_PRIOR_MSG_CHARS = 220
 export const MAX_PROPOSAL_CHARS = 1_200
 export const MAX_SHORT_CONFIRM_CHARS = 400
 export const MAX_AGENT_THINKING_CHARS = 400
+export const MAX_DELEGATED_TASK_CHARS = 400
+export const MAX_EDIT_PREVIEW_CHARS = 240
 export const MAX_RECENT_ACTIONS = 5
 export const MAX_TRACKED_ARTIFACTS = 64
 export const MAX_PENDING_CALLS = 128
@@ -73,6 +75,244 @@ export function computeSelfExtensionProtectedRoots(): string[] {
 }
 
 export const SELF_EXT_ROOTS = computeSelfExtensionProtectedRoots()
+
+function expandLeadingTilde(rawPath: string): string {
+  const trimmed = rawPath.trim()
+  if (trimmed === "~") return homedir()
+  if (trimmed.startsWith("~/")) return join(homedir(), trimmed.slice(2))
+  return trimmed
+}
+
+export function resolvePackageJsonPath(): string | null {
+  try {
+    const selfFile = fileURLToPath(import.meta.url)
+    const dir = dirname(selfFile)
+    const root = basename(dir).toLowerCase() === "src" ? dirname(dir) : dir
+    return join(root, "package.json")
+  } catch {
+    return null
+  }
+}
+
+export const PACKAGE_JSON_PATH = resolvePackageJsonPath()
+
+function readVersionFromPackageJson(pkgPath: string | null): string | null {
+  if (!pkgPath) return null
+  try {
+    if (!existsSync(pkgPath)) return null
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: unknown }
+    return typeof parsed?.version === "string" && parsed.version.trim() ? parsed.version.trim() : null
+  } catch {
+    return null
+  }
+}
+
+export const EXTENSION_VERSION: string = readVersionFromPackageJson(PACKAGE_JSON_PATH) ?? "unknown"
+
+let diskVersionCache: { path: string; mtimeMs: number; version: string | null } | null = null
+
+export function getDiskExtensionVersion(pkgPath: string | null = PACKAGE_JSON_PATH): string | null {
+  if (!pkgPath) return null
+  try {
+    if (!existsSync(pkgPath)) return null
+    const st = statSync(pkgPath)
+    if (diskVersionCache && diskVersionCache.path === pkgPath && diskVersionCache.mtimeMs === st.mtimeMs) {
+      return diskVersionCache.version
+    }
+    const version = readVersionFromPackageJson(pkgPath)
+    diskVersionCache = { path: pkgPath, mtimeMs: st.mtimeMs, version }
+    return version
+  } catch {
+    return null
+  }
+}
+
+export function getStaleExtensionNotice(
+  pkgPath: string | null = PACKAGE_JSON_PATH,
+  loadedVersion: string = EXTENSION_VERSION,
+): string | null {
+  if (!loadedVersion || loadedVersion === "unknown") return null
+  const onDisk = getDiskExtensionVersion(pkgPath)
+  if (!onDisk || onDisk === loadedVersion) return null
+  return `loaded v${loadedVersion}, on disk v${onDisk} — restart OMP to reload`
+}
+
+export function parseProcessFlagValues(flagName: string, argv: readonly string[] = process.argv): string[] {
+  const out: string[] = []
+  const prefix = `${flagName}=`
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === "--") break
+    if (arg === flagName) {
+      const next = argv[i + 1]
+      if (next !== undefined && next !== "--" && !next.startsWith("-")) {
+        const trimmed = next.trim()
+        if (trimmed) out.push(trimmed)
+        i++
+      }
+      continue
+    }
+    if (arg.startsWith(prefix)) {
+      const val = arg.slice(prefix.length).trim()
+      if (val) out.push(val)
+    }
+  }
+  return out
+}
+
+export function getLaunchBaseCwd(argv: readonly string[] = process.argv): string {
+  const cwdFlags = parseProcessFlagValues("--cwd", argv)
+  if (cwdFlags.length > 0) {
+    const last = expandLeadingTilde(cwdFlags[cwdFlags.length - 1])
+    // OMP calls chdir() into `--cwd` during startup before loading extensions, so a relative `--cwd`
+    // is ALREADY reflected in `process.cwd()` (re-resolving it would produce `<cwd>/<cwd>`).
+    if (isAbsolute(last)) return resolve(last)
+  }
+  return process.cwd()
+}
+
+export function getOmpConfigOverlayPaths(
+  argv: readonly string[] = process.argv,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const baseCwd = getLaunchBaseCwd(argv)
+  const envEntries = (env.PI_CONFIG_FILES ?? "")
+    .split(delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const cliEntries = parseProcessFlagValues("--config", argv)
+  const out: string[] = []
+  for (const raw of [...envEntries, ...cliEntries]) {
+    const expanded = expandLeadingTilde(raw)
+    out.push(isAbsolute(expanded) ? resolve(expanded) : resolve(baseCwd, expanded))
+  }
+  return out
+}
+
+export function getCliAddDirs(argv: readonly string[] = process.argv): string[] {
+  const baseCwd = getLaunchBaseCwd(argv)
+  return parseProcessFlagValues("--add-dir", argv).map((raw) => {
+    const expanded = expandLeadingTilde(raw)
+    return isAbsolute(expanded) ? resolve(expanded) : resolve(baseCwd, expanded)
+  })
+}
+
+export interface MergedOmpSettings {
+  judgeSelectors: string[]
+  additionalDirectories: string[]
+}
+
+let ompSettingsCache: { sig: string; settings: MergedOmpSettings } | null = null
+
+export function clearOmpSettingsCache(): void {
+  ompSettingsCache = null
+}
+
+function parseYamlObject(raw: string): Record<string, unknown> | null {
+  try {
+    const bunYaml = (globalThis as { Bun?: { YAML?: { parse?: (s: string) => unknown } } }).Bun?.YAML?.parse
+    if (typeof bunYaml !== "function") return null
+    const doc = bunYaml(raw)
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null
+    return doc as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+export function readMergedOmpSettings(
+  argv: readonly string[] = process.argv,
+  env: NodeJS.ProcessEnv = process.env,
+): MergedOmpSettings {
+  const files = [OMP_CONFIG_PATH, ...getOmpConfigOverlayPaths(argv, env)]
+  const sigParts: string[] = []
+  for (const f of files) {
+    try {
+      if (existsSync(f)) {
+        const st = statSync(f)
+        sigParts.push(`${f}:${st.mtimeMs}:${st.size}`)
+      } else {
+        sigParts.push(`${f}:missing`)
+      }
+    } catch {
+      sigParts.push(`${f}:err`)
+    }
+  }
+  const sig = sigParts.join("|")
+  if (ompSettingsCache && ompSettingsCache.sig === sig) {
+    return ompSettingsCache.settings
+  }
+
+  let primaryJudge: string | undefined
+  let fallbackJudges: string[] = []
+  let additionalDirectories: string[] = []
+  const baseCwd = getLaunchBaseCwd(argv)
+
+  for (const f of files) {
+    try {
+      if (!existsSync(f)) continue
+      const doc = parseYamlObject(readFileSync(f, "utf8"))
+      if (!doc) continue
+
+      const modelRoles = doc.modelRoles
+      if (modelRoles && typeof modelRoles === "object" && !Array.isArray(modelRoles)) {
+        const mr = modelRoles as Record<string, unknown>
+        if (Object.prototype.hasOwnProperty.call(mr, "judge")) {
+          if (typeof mr.judge === "string" && mr.judge.trim()) primaryJudge = mr.judge.trim()
+          else primaryJudge = undefined
+        }
+      }
+
+      const retry = doc.retry
+      if (retry && typeof retry === "object" && !Array.isArray(retry)) {
+        const fc = (retry as Record<string, unknown>).fallbackChains
+        if (fc && typeof fc === "object" && !Array.isArray(fc)) {
+          const fco = fc as Record<string, unknown>
+          if (Object.prototype.hasOwnProperty.call(fco, "judge")) {
+            const val = fco.judge
+            if (typeof val === "string" && val.trim()) {
+              fallbackJudges = [val.trim()]
+            } else if (Array.isArray(val)) {
+              fallbackJudges = val
+                .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+                .map((item) => item.trim())
+            } else {
+              fallbackJudges = []
+            }
+          }
+        }
+      }
+
+      const workspace = doc.workspace
+      if (workspace && typeof workspace === "object" && !Array.isArray(workspace)) {
+        const ws = workspace as Record<string, unknown>
+        if (Object.prototype.hasOwnProperty.call(ws, "additionalDirectories")) {
+          const dirs = ws.additionalDirectories
+          if (Array.isArray(dirs)) {
+            additionalDirectories = dirs
+              .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+              .map((item) => {
+                const expanded = expandLeadingTilde(item)
+                return isAbsolute(expanded) ? resolve(expanded) : resolve(baseCwd, expanded)
+              })
+          } else {
+            additionalDirectories = []
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable overlay
+    }
+  }
+
+  const judgeSelectors = [...new Set([...(primaryJudge ? [primaryJudge] : []), ...fallbackJudges])]
+  const settings: MergedOmpSettings = {
+    judgeSelectors,
+    additionalDirectories: [...new Set(additionalDirectories)],
+  }
+  ompSettingsCache = { sig, settings }
+  return settings
+}
 
 export type JudgeMode = "enforce" | "shadow" | "off"
 export type GrantDuration = "turn" | "timed" | "always"
@@ -190,6 +430,13 @@ export interface RiskRule {
   blockHeadless?: boolean
   /** Minimum profile required for this rule to apply (defaults to "relaxed", i.e. active in all profiles) */
   minProfile?: ProfileName
+  /** When set, only match parsed shell segments whose unquoted command binary (or prefix for `mkfs*`) matches one of these names */
+  cmdBins?: string[]
+  /** When set alongside `cmdBins: ["git"]`, require the parsed git subcommand (outside `-m`/`--message`) to match one of these verbs */
+  gitSubcommands?: string[]
+  /** When set, match only across a multi-segment pipeline where an upstream binary feeds a downstream shell sink */
+  pipeUpstreamBins?: string[]
+  pipeDownstreamBins?: string[]
 }
 
 export interface JudgeResult {
@@ -200,6 +447,8 @@ export interface JudgeResult {
   error?: string
   backend?: "native" | "chat" | "direct-loopback"
   judgeModel?: string
+  stage?: 1 | 2
+  stage2Veto?: boolean
 }
 
 export interface ShellWord {
@@ -253,6 +502,8 @@ export interface UserJudgeContext {
   confirmedProposal?: string
   recentActions: string[]
   agentThinking?: string
+  delegatedTask?: string
+  agentContext?: { kind: string; name?: string }
 }
 
 export interface OmpModelLike {

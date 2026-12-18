@@ -6,8 +6,10 @@ import { existsSync, readFileSync } from "node:fs"
 import { appendAuditLog, formatRecentAuditLines } from "./audit.ts"
 import {
   clearPolicyCache,
+  extractLiveAdditionalDirs,
   formatPolicyDiff,
   getActivePolicy,
+  getAdditionalWorkspaceRoots,
   saveUserConfigAtomic,
   setSessionProfileOverride,
   validateAndCompileUserConfig,
@@ -38,7 +40,9 @@ import { buildContextualPreview, clipHeadTail, redactSecrets } from "./redact.ts
 import { assessToolCall } from "./rules.ts"
 import {
   CONFIG_PATH,
+  EXTENSION_VERSION,
   GRANTS_PATH,
+  getStaleExtensionNotice,
   type ApprovalGrant,
   type GrantCandidate,
   type JudgeMode,
@@ -62,9 +66,14 @@ export default function safetyJudge(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async (event, ctx) => {
     if (ctx.agent?.kind !== "main") return
     clearTurnGrants()
-    const prompt = typeof event.prompt === "string" ? event.prompt : ""
+    const ev = event as { prompt?: unknown; synthetic?: boolean; attribution?: string }
+    const prompt = typeof ev.prompt === "string" ? ev.prompt : ""
     const raw = ctx.sessionManager?.getBranch?.() ?? []
-    recordMainTurnStart(prompt, raw)
+    recordMainTurnStart(prompt, raw, {
+      synthetic: ev.synthetic,
+      attribution: ev.attribution,
+      sessionManager: ctx.sessionManager as never,
+    })
   })
 
   pi.on("tool_result", (event) => {
@@ -293,11 +302,13 @@ export default function safetyJudge(pi: ExtensionAPI): void {
 
       const policy = getActivePolicy()
       const activeGrantCount = getActiveGrantCount(policy)
+      const staleNotice = getStaleExtensionNotice()
       ctx.ui.notify(
-        `Safety judge: ${mode.toUpperCase()} | profile=${policy.profileName} | judge=${describeActiveJudgeRoute(policy)} | minPAllow=${Math.round(policy.minAllowProbability * 100)}% | ` +
+        `Safety judge v${EXTENSION_VERSION}: ${mode.toUpperCase()} | profile=${policy.profileName} | judge=${describeActiveJudgeRoute(policy)} | minPAllow=${Math.round(policy.minAllowProbability * 100)}% | ` +
           `fastAllow=${stats.fastAllow} grantAllow=${stats.grantAllow} judgeAllow=${stats.judgeAllow} approved=${stats.userApproved} denied=${stats.userDenied} shadowAsk=${stats.shadowWouldAsk} headlessBlock=${stats.headlessBlocked} errors=${stats.errors} | grants=${activeGrantCount}` +
+          (staleNotice ? ` | STALE: ${staleNotice}` : "") +
           (policy.configError ? ` | CONFIG_ERROR: ${policy.configError}` : ""),
-        policy.configError ? "warning" : "info",
+        policy.configError || staleNotice ? "warning" : "info",
       )
     },
   })
@@ -312,7 +323,8 @@ export default function safetyJudge(pi: ExtensionAPI): void {
           ? resolveLexical(input.cwd.trim(), ctx.cwd)
           : ctx.cwd
 
-      const check = assessToolCall(event.toolName, input, ctx.cwd, effectiveCwd, policy)
+      const liveSessionDirs = extractLiveAdditionalDirs(ctx.sessionManager as never)
+      const check = assessToolCall(event.toolName, input, ctx.cwd, effectiveCwd, policy, liveSessionDirs)
       if (!check.risky) {
         stageSessionCreatedArtifacts(toolCallId, event.toolName, input, ctx.cwd, effectiveCwd)
         stats.fastAllow++
@@ -404,7 +416,17 @@ export default function safetyJudge(pi: ExtensionAPI): void {
         }
       } else {
         const linkedWorktrees = getLinkedWorktreeRoots(ctx.cwd)
-        judge = await callConfiguredJudge(ctx as never, effectiveCwd, linkedWorktrees, userCtx, event.toolName, redactedFull, policy)
+        const extraWorkspaceRoots = getAdditionalWorkspaceRoots(ctx.cwd, policy, liveSessionDirs)
+        judge = await callConfiguredJudge(
+          ctx as never,
+          effectiveCwd,
+          linkedWorktrees,
+          userCtx,
+          event.toolName,
+          redactedFull,
+          policy,
+          extraWorkspaceRoots,
+        )
         if (judge.error && judge.pAllow === 0) stats.errors++
       }
 
@@ -424,6 +446,7 @@ export default function safetyJudge(pi: ExtensionAPI): void {
           decision: "allow",
           backend: judge.backend,
           judgeModel: judge.judgeModel,
+          stage: judge.stage,
           pAllow: Number(judge.pAllow.toFixed(3)),
           latencyMs: judge.latencyMs,
         })
@@ -445,6 +468,8 @@ export default function safetyJudge(pi: ExtensionAPI): void {
           decision: "shadow_would_ask",
           backend: judge.backend,
           judgeModel: judge.judgeModel,
+          stage: judge.stage,
+          stage2Veto: judge.stage2Veto || undefined,
           pAllow: Number(judge.pAllow.toFixed(3)),
           reasonTag: judge.reasonTag,
           latencyMs: judge.latencyMs,
@@ -478,6 +503,8 @@ export default function safetyJudge(pi: ExtensionAPI): void {
           decision: "headless_block",
           backend: judge.backend,
           judgeModel: judge.judgeModel,
+          stage: judge.stage,
+          stage2Veto: judge.stage2Veto || undefined,
           pAllow: Number(judge.pAllow.toFixed(3)),
           reasonTag: judge.reasonTag,
           latencyMs: judge.latencyMs,
@@ -538,6 +565,8 @@ export default function safetyJudge(pi: ExtensionAPI): void {
           grantScope: decision.grantDuration && missingGrants.length > 0 ? missingGrants.map((g) => g.scopeId).join(" + ") : undefined,
           backend: judge.backend,
           judgeModel: judge.judgeModel,
+          stage: judge.stage,
+          stage2Veto: judge.stage2Veto || undefined,
           pAllow: Number(judge.pAllow.toFixed(3)),
           reasonTag: judge.reasonTag,
           latencyMs: judge.latencyMs,
@@ -560,6 +589,8 @@ export default function safetyJudge(pi: ExtensionAPI): void {
         decision: "ask_denied",
         backend: judge.backend,
         judgeModel: judge.judgeModel,
+        stage: judge.stage,
+        stage2Veto: judge.stage2Veto || undefined,
         pAllow: Number(judge.pAllow.toFixed(3)),
         reasonTag: judge.reasonTag,
         latencyMs: judge.latencyMs,

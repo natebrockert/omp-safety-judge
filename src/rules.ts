@@ -11,6 +11,9 @@ import {
   collectNestedExecutableScripts,
   extractShellStringsFromCode,
   normalizeBashForScan,
+  parseCommandTokens,
+  skipLeadingWrappers,
+  splitShellStatements,
   stripHeredocBodies,
   stringifyToolInput,
 } from "./shell.ts"
@@ -43,16 +46,82 @@ import {
   type ResolvedPolicy,
   type RiskAssessment,
   type RuleMatch,
+  type ShellWord,
 } from "./types.ts"
 
 function isUnscopableRemoteInvocation(inv: ReturnType<typeof listRemoteInvocations>[number]): boolean {
   return Boolean(inv.hasUnsafeOption || !inv.dest || /[\s$`]/.test(inv.dest))
 }
 
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+  "--exec-path",
+])
+
+function matchesCmdBin(bin: string, allowed: string[]): boolean {
+  for (const cand of allowed) {
+    if (cand.endsWith("*")) {
+      if (bin.startsWith(cand.slice(0, -1))) return true
+    } else if (bin === cand) {
+      return true
+    }
+  }
+  return false
+}
+
+function parseGitInvocation(words: ShellWord[], cmdIdx: number): { subcommand?: string; sanitizedCmd: string } {
+  let i = cmdIdx + 1
+  while (i < words.length) {
+    const w = words[i].unquoted
+    if (w === "--") {
+      i++
+      break
+    }
+    if (!w.startsWith("-")) break
+    if (GIT_GLOBAL_VALUE_FLAGS.has(w)) {
+      i += 2
+      continue
+    }
+    i++
+  }
+  if (i >= words.length) return { sanitizedCmd: "git" }
+  const subcommand = words[i].unquoted.toLowerCase()
+  const rest: string[] = [subcommand]
+  let pastDD = false
+  for (let j = i + 1; j < words.length; j++) {
+    const w = words[j].unquoted
+    if (!pastDD && w === "--") {
+      pastDD = true
+      rest.push(w)
+      continue
+    }
+    if (!pastDD && (w === "-m" || w === "--message" || w === "-F" || w === "--file")) {
+      // Omit message text so prose inside `-m "..."` never false-triggers git subcommand flag regexes
+      j++
+      continue
+    }
+    if (!pastDD && (w.startsWith("--message=") || w.startsWith("-m") && w.length > 2)) {
+      continue
+    }
+    rest.push(w)
+  }
+  return { subcommand, sanitizedCmd: `git ${rest.join(" ")}` }
+}
+
+const DOCKER_VERB_PAT =
+  /^docker(?:-compose)?(?:\s+-[a-zA-Z0-9-]+(?:=[^\s;&|\n]+)?(?:\s+(?!-)[^\s;&|\n]+)?){0,4}(?:\s+(?:compose|system|container|image|volume|network|builder|stack|service|swarm))?(?:\s+-[a-zA-Z0-9-]+(?:=[^\s;&|\n]+)?(?:\s+(?!-)[^\s;&|\n]+)?){0,4}\s+(rm|rmi|prune|stop|kill|down|restart|up|pull|run)\b/
+
 export function deriveBashGrantScopes(
   ruleLabel: string,
   joinedCmd: string,
   remoteInvocations: ReturnType<typeof listRemoteInvocations> = listRemoteInvocations(joinedCmd),
+  nestedScripts: readonly string[] = [],
 ): { scopeId: string; shortLabel: string }[] | null {
   if (ruleLabel === "remote SSH/SCP/SFTP") {
     if (remoteInvocations.length === 0) return null
@@ -71,8 +140,20 @@ export function deriveBashGrantScopes(
   }
   if (ruleLabel === "docker lifecycle/cleanup" || ruleLabel === "docker-compose lifecycle") {
     const verbs = new Set<string>()
-    for (const m of joinedCmd.matchAll(/\b(rm|rmi|prune|stop|kill|down|restart|up|pull|run)\b/g)) {
-      if (m[1]) verbs.add(m[1])
+    for (const script of [joinedCmd, ...nestedScripts]) {
+      const { outer } = stripHeredocBodies(script)
+      for (const pipe of splitShellStatements(outer)) {
+        for (const seg of pipe) {
+          const { words } = parseCommandTokens(seg)
+          const cmdIdx = skipLeadingWrappers(words)
+          if (cmdIdx >= words.length) continue
+          const bin = basename(words[cmdIdx].unquoted).toLowerCase()
+          if (bin !== "docker" && bin !== "docker-compose") continue
+          const unquotedCmd = `${bin} ${words.slice(cmdIdx + 1).map((w) => w.unquoted).join(" ")}`
+          const m = unquotedCmd.match(DOCKER_VERB_PAT)
+          if (m?.[1]) verbs.add(m[1])
+        }
+      }
     }
     if (verbs.size !== 1) return null
     const [action] = verbs
@@ -90,15 +171,88 @@ export function matchAllBashRules(cmd: string, policy = getActivePolicy()): Rule
   const joined = cmd.replace(/\\\r?\n/g, "")
   const dequoted = normalizeBashForScan(cmd)
   const hits: RuleMatch[] = []
+  const seenIds = new Set<string>()
+  const pushHit = (rule: RuleMatch["rule"], offset: number) => {
+    if (seenIds.has(rule.id)) return
+    seenIds.add(rule.id)
+    hits.push({ rule, offset })
+  }
+
   const activeRules = [
     ...BASH_RISK_RULES.filter((r) => isRuleActiveForProfile(r, policy.profileName)),
     ...policy.extraRiskRules,
   ]
-  for (const rule of activeRules) {
+  const cmdRules = activeRules.filter((r) => r.cmdBins && r.cmdBins.length > 0)
+  const pipeRules = activeRules.filter((r) => r.pipeUpstreamBins && r.pipeDownstreamBins)
+  const fullScriptRules = activeRules.filter((r) => !r.cmdBins && !r.pipeUpstreamBins)
+  const sudoRule = cmdRules.find((r) => r.id === "privileged-sudo")
+
+  const pipelines = splitShellStatements(joined)
+  let searchFrom = 0
+  for (const pipe of pipelines) {
+    const parsedPipe = pipe.map((seg) => {
+      const trimmed = seg.trim()
+      const idxInJoined = trimmed ? joined.indexOf(trimmed, searchFrom) : -1
+      const offset = idxInJoined >= 0 ? idxInJoined : trimmed ? joined.indexOf(trimmed) : -1
+      if (idxInJoined >= 0) searchFrom = idxInJoined + trimmed.length
+      const { words } = parseCommandTokens(seg)
+      const cmdIdx = skipLeadingWrappers(words)
+      const hasSudoWrapper = words.slice(0, cmdIdx).some((w) => basename(w.unquoted).toLowerCase() === "sudo")
+      const bin = cmdIdx < words.length ? basename(words[cmdIdx].unquoted).toLowerCase() : ""
+      const unquotedCmd =
+        cmdIdx < words.length
+          ? `${bin}${cmdIdx + 1 < words.length ? ` ${words.slice(cmdIdx + 1).map((w) => w.unquoted).join(" ")}` : ""}`
+          : ""
+      return { seg, words, cmdIdx, bin, hasSudoWrapper, unquotedCmd, offset }
+    })
+
+    for (const ps of parsedPipe) {
+      if (ps.hasSudoWrapper && sudoRule) {
+        pushHit(sudoRule, ps.offset)
+      }
+      if (!ps.bin) continue
+      const gitInfo = ps.bin === "git" ? parseGitInvocation(ps.words, ps.cmdIdx) : null
+      for (const rule of cmdRules) {
+        if (seenIds.has(rule.id)) continue
+        if (!matchesCmdBin(ps.bin, rule.cmdBins!)) continue
+        if (rule.gitSubcommands) {
+          if (!gitInfo?.subcommand || !rule.gitSubcommands.includes(gitInfo.subcommand)) continue
+          if (rule.pattern.test(gitInfo.sanitizedCmd)) {
+            pushHit(rule, ps.offset)
+          }
+          continue
+        }
+        if (rule.pattern.test(ps.seg) || rule.pattern.test(ps.unquotedCmd)) {
+          pushHit(rule, ps.offset)
+        }
+      }
+    }
+
+    if (parsedPipe.length > 1 && pipeRules.length > 0) {
+      for (const rule of pipeRules) {
+        if (seenIds.has(rule.id)) continue
+        for (let i = 0; i < parsedPipe.length - 1; i++) {
+          if (!parsedPipe[i].bin || !matchesCmdBin(parsedPipe[i].bin, rule.pipeUpstreamBins!)) continue
+          for (let j = i + 1; j < parsedPipe.length; j++) {
+            if (!parsedPipe[j].bin || !matchesCmdBin(parsedPipe[j].bin, rule.pipeDownstreamBins!)) continue
+            const rawSlice = parsedPipe.slice(i, j + 1).map((p) => p.seg).join(" | ")
+            const unquotedSlice = parsedPipe.slice(i, j + 1).map((p) => p.unquotedCmd).join(" | ")
+            if (rule.pattern.test(rawSlice) || rule.pattern.test(unquotedSlice)) {
+              pushHit(rule, parsedPipe[i].offset)
+              break
+            }
+          }
+          if (seenIds.has(rule.id)) break
+        }
+      }
+    }
+  }
+
+  for (const rule of fullScriptRules) {
     const o1 = findMatchOffset(rule.pattern, joined)
     const o2 = o1 >= 0 ? o1 : findMatchOffset(rule.pattern, dequoted)
     if (o2 >= 0) {
-      hits.push({ rule, offset: o2 })
+      pushHit(rule, o2)
     }
   }
   return hits
@@ -277,16 +431,209 @@ function collectLspTargetPaths(
   return { paths: [...new Set(paths)], missingRequiredTarget, renamePairs }
 }
 
+const READONLY_GITHUB_OPS = new Set([
+  "repo_view",
+  "file_read",
+  "search_issues",
+  "search_prs",
+  "search_code",
+  "search_commits",
+  "search_repos",
+  "run_watch",
+])
+
+const READONLY_GITLAB_OPS = new Set([
+  "repo_view",
+  "file_read",
+  "issue_view",
+  "mr_discussions",
+  "search_mrs",
+  "search_issues",
+  "search_code",
+  "search_commits",
+  "search_projects",
+  "pipeline_list",
+  "pipeline_view",
+  "pipeline_watch",
+  "job_log",
+  "ci_lint",
+])
+
+const GITLAB_NON_FORCE_MUTATIONS = new Set(["mr_note", "mr_discussion_resolve", "job_retry"])
+
+function assessForgeToolCall(
+  toolName: "github" | "gitlab",
+  input: Record<string, unknown>,
+  wsReal: string,
+  wsName: string,
+  policy: ResolvedPolicy,
+): RiskAssessment {
+  const rawOp = typeof input.op === "string" ? input.op.trim() : ""
+  const op = rawOp.toLowerCase()
+  const readonlySet = toolName === "github" ? READONLY_GITHUB_OPS : READONLY_GITLAB_OPS
+  if (op && readonlySet.has(op)) return { risky: false }
+
+  const checkoutOp = toolName === "github" ? "pr_checkout" : "mr_checkout"
+  const pushOp = toolName === "github" ? "pr_push" : "mr_push"
+  const createOp = toolName === "github" ? "pr_create" : "mr_create"
+  const updateOp = toolName === "github" ? "pr_update" : "mr_update"
+
+  if (op === checkoutOp) {
+    // OMP's pr_checkout / mr_checkout writes local `.git/config` branch remote/merge/push settings and can reset branches.
+    return {
+      risky: true,
+      ruleId: `${toolName}-${checkoutOp.replace("_", "-")}`,
+      label: `${toolName} ${checkoutOp} (writes .git/config)`,
+      forceAsk: true,
+      protected: true,
+      blockHeadless: true,
+      binaryReason: "writes .git/config and local branch refs — one-time review",
+    }
+  }
+
+  if (op === pushOp) {
+    const isForce = input.force === true || input.forceWithLease === true
+    if (isForce) {
+      return {
+        risky: true,
+        ruleId: `${toolName}-force-push`,
+        label: `${toolName} ${pushOp} (force)`,
+        blockHeadless: policy.profile.blockHeadlessNonProtected,
+        grantCandidate: {
+          workspace: wsReal,
+          tool: toolName,
+          scopeId: `${toolName}:${pushOp}_force`,
+          label: `${toolName} ${pushOp} (force) in ${wsName}`,
+        },
+      }
+    }
+    if (policy.profileName === "relaxed") return { risky: false }
+    return {
+      risky: true,
+      ruleId: `${toolName}-${pushOp.replace("_", "-")}`,
+      label: `${toolName} ${pushOp}`,
+      blockHeadless: policy.profile.blockHeadlessNonProtected,
+      grantCandidate: {
+        workspace: wsReal,
+        tool: toolName,
+        scopeId: `${toolName}:${pushOp}`,
+        label: `${toolName} ${pushOp} in ${wsName}`,
+      },
+    }
+  }
+
+  if (op === createOp || op === updateOp) {
+    return {
+      risky: true,
+      ruleId: `${toolName}-mutate`,
+      label: `${toolName} ${op}`,
+      blockHeadless: policy.profile.blockHeadlessNonProtected,
+      grantCandidate: {
+        workspace: wsReal,
+        tool: toolName,
+        scopeId: `${toolName}:${op}`,
+        label: `${toolName} ${op} in ${wsName}`,
+      },
+    }
+  }
+
+  if (toolName === "gitlab" && GITLAB_NON_FORCE_MUTATIONS.has(op)) {
+    if (policy.profileName === "relaxed") return { risky: false }
+    return {
+      risky: true,
+      ruleId: "gitlab-mutate",
+      label: `gitlab ${op}`,
+      blockHeadless: policy.profile.blockHeadlessNonProtected,
+      grantCandidate: {
+        workspace: wsReal,
+        tool: "gitlab",
+        scopeId: `gitlab:${op}`,
+        label: `gitlab ${op} in ${wsName}`,
+      },
+    }
+  }
+
+  return {
+    risky: true,
+    ruleId: `${toolName}-unknown-op`,
+    label: `unrecognized ${toolName} operation (${rawOp || "none"})`,
+    forceAsk: true,
+    blockHeadless: true,
+    binaryReason: `unrecognized ${toolName} operation — one-time review`,
+  }
+}
+
 export function assessToolCall(
   toolName: string,
   input: Record<string, unknown>,
   cwd: string,
   effectiveCwd: string,
   policy = getActivePolicy(),
+  liveSessionDirs?: readonly string[],
 ): RiskAssessment {
-  if (isTrustedTool(toolName, policy)) return { risky: false }
   const wsReal = resolveRealTarget(cwd, cwd)
   const wsName = basename(wsReal) || wsReal
+
+  // Built-in OMP forge & managed-skill tools are dispatched before generic trusted prefixes so they cannot be accidentally exempted
+  if (toolName === "github" || toolName === "gitlab") {
+    return assessForgeToolCall(toolName, input, wsReal, wsName, policy)
+  }
+
+  if (toolName === "manage_skill") {
+    const rawAction = typeof input.action === "string" ? input.action.trim() : ""
+    const action = rawAction.toLowerCase()
+    const rawName = typeof input.name === "string" ? input.name.trim() : ""
+    if (!rawName || /[\\/]/.test(rawName) || rawName.includes("..")) {
+      return {
+        risky: true,
+        ruleId: "manage-skill-invalid",
+        label: `manage_skill invalid name (${rawName || "empty"})`,
+        forceAsk: true,
+        protected: true,
+        blockHeadless: true,
+        binaryReason: "invalid or traversal skill name — one-time review",
+      }
+    }
+    if (action === "delete") {
+      return {
+        risky: true,
+        ruleId: "manage-skill-delete",
+        label: `delete managed skill (${rawName})`,
+        blockHeadless: policy.profile.blockHeadlessNonProtected,
+        grantCandidate: {
+          workspace: wsReal,
+          tool: "manage_skill",
+          scopeId: "manage_skill:delete",
+          label: `manage_skill delete in ${wsName}`,
+        },
+      }
+    }
+    if (action === "create" || action === "update") {
+      if (!policy.profile.judgeOutsideWorkspaceWrites) return { risky: false }
+      return {
+        risky: true,
+        ruleId: "manage-skill-write",
+        label: `${action} managed skill (${rawName})`,
+        blockHeadless: policy.profile.blockHeadlessNonProtected,
+        grantCandidate: {
+          workspace: wsReal,
+          tool: "manage_skill",
+          scopeId: `manage_skill:${action}`,
+          label: `manage_skill ${action} in ${wsName}`,
+        },
+      }
+    }
+    return {
+      risky: true,
+      ruleId: "manage-skill-unknown",
+      label: `unrecognized manage_skill action (${rawAction || "none"})`,
+      forceAsk: true,
+      blockHeadless: true,
+      binaryReason: "unrecognized manage_skill action — one-time review",
+    }
+  }
+
+  if (isTrustedTool(toolName, policy)) return { risky: false }
 
   // 0. LSP tool: allow read-only inspection actions; scale mutating workspace edits monotonically across relaxed -> balanced -> strict
   if (toolName === "lsp") {
@@ -356,7 +703,7 @@ export function assessToolCall(
         }
       }
     }
-    const hasOutside = lspPaths.some((p) => !isInsideWorkspaceOrTemp(p, cwd, policy))
+    const hasOutside = lspPaths.some((p) => !isInsideWorkspaceOrTemp(p, cwd, policy, liveSessionDirs))
     const isKnownMutation = Boolean(action && GRANTABLE_LSP_MUTATION_ACTIONS.has(action))
     const isInWorkspaceKnownMutation = Boolean(isKnownMutation && lspPaths.length > 0 && !missingRequiredTarget && !hasOutside)
 
@@ -560,7 +907,7 @@ export function assessToolCall(
     const outsideDirs = new Set<string>()
     let firstOutside = ""
     for (const p of filePaths) {
-      if (!isInsideWorkspaceOrTemp(p, cwd, policy)) {
+      if (!isInsideWorkspaceOrTemp(p, cwd, policy, liveSessionDirs)) {
         if (!firstOutside) firstOutside = p
         outsideDirs.add(dirname(resolveRealTarget(p, cwd)))
       }
@@ -754,7 +1101,7 @@ export function assessToolCall(
       let requiredGrants: GrantCandidate[] | undefined
       let binaryReason: string | undefined
       if (!anyProtected && !anyForceAsk && !truncated && distinctLabels.size === 1) {
-        const scopes = deriveBashGrantScopes(matched.rule.label, joined, allRemoteInvocations)
+        const scopes = deriveBashGrantScopes(matched.rule.label, joined, allRemoteInvocations, nestedScripts)
         if (scopes && scopes.length === 1) {
           grantCandidate = {
             workspace: effectiveWsReal,
@@ -835,9 +1182,9 @@ export function assessToolCall(
         // Match first (path) argument for sawLiteralFsArg so a literal data payload (`fs.writeFileSync(varPath, 'hello')`) never masks an unresolved destination,
         // and separately inspect second-argument destinations of 2-path mutators (`rename`/`replace`/`move`/`copy*`/`symlink`/`link`).
         const fsFirstArgRe =
-          /(?:\bopen\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`]\s*,\s*(?:mode\s*=\s*)?['"][rbtU]*[wax+][rwxabt+U]*['"]|\b(?:Path|writeFile(?:Sync)?|appendFile(?:Sync)?|rmSync|unlinkSync|rmdirSync|renameSync|copyFile(?:Sync)?|chmodSync|chownSync|truncateSync|mkdirSync|symlinkSync|linkSync|openSync|createWriteStream)\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`]|\b(?:os\.(?:remove|unlink|rmdir|removedirs|rename|replace|chmod|chown|symlink|link|truncate|mkdir|makedirs)|shutil\.(?:rmtree|move|copy(?:2|file|tree|mode|stat)?|chown|make_archive|unpack_archive)|fs(?:\.promises)?\.(?:rm|unlink|rmdir|write|append|rename|copy|chmod|chown|truncate|mkdir|symlink|link|open(?:Sync)?|createWriteStream)[A-Za-z_]*|Bun\.write|Deno\.(?:write(?:TextFile|File)?(?:Sync)?|remove(?:Sync)?|mkdir(?:Sync)?))\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`])/gi
+          /(?:(?<![.\w$])write\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`]|\bopen\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`]\s*,\s*(?:mode\s*=\s*)?['"][rbtU]*[wax+][rwxabt+U]*['"]|\b(?:Path|writeFile(?:Sync)?|appendFile(?:Sync)?|rmSync|unlinkSync|rmdirSync|renameSync|copyFile(?:Sync)?|chmodSync|chownSync|truncateSync|mkdirSync|symlinkSync|linkSync|openSync|createWriteStream)\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`]|\b(?:os\.(?:remove|unlink|rmdir|removedirs|rename|replace|chmod|chown|symlink|link|truncate|mkdir|makedirs)|shutil\.(?:rmtree|move|copy(?:2|file|tree|mode|stat)?|chown|make_archive|unpack_archive)|fs(?:\.promises)?\.(?:rm|unlink|rmdir|write|append|rename|copy|chmod|chown|truncate|mkdir|symlink|link|open(?:Sync)?|createWriteStream)[A-Za-z_]*|Bun\.write|Deno\.(?:write(?:TextFile|File)?(?:Sync)?|remove(?:Sync)?|mkdir(?:Sync)?))\s*\(\s*[rfb]?['"`]([^'"`\n]+)['"`])/gi
         for (const m of code.matchAll(fsFirstArgRe)) {
-          const argPath = (m[1] ?? m[2] ?? m[3] ?? "").trim()
+          const argPath = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim()
           if (!argPath) continue
           sawLiteralFsArg = true
           if (isProtectedPath(argPath, effectiveCwd, policy) || classifyProtectedToken(argPath, policy) !== null) {
